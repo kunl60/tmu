@@ -188,3 +188,21 @@ void cb_get_literals(
     unsigned int number_of_state_bits,
     unsigned int *result
 );
+int cb_subsumption(
+    unsigned int *ta_state,
+    int number_of_clauses,
+    int number_of_literals,
+    int number_of_state_bits,
+    unsigned int *clause_output,
+    int *clause_active,
+    int *correct_side,
+    int *alive,
+    long long *experience,
+    double *error,
+    unsigned int *prev_incl,
+    int *weights,
+    double beta,
+    long long theta,
+    double eps0,
+    int *action_buf
+);

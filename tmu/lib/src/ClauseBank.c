@@ -1045,3 +1045,133 @@ int cb_number_of_include_actions(
 
 	return(number_of_include_actions);
 }
+
+/*
+XCS-style action-set subsumption for one class on one sample (see
+TMClassifier.mechanism_subsumption). All arrays are this class's rows.
+
+  1. For each alive, active clause that fired: compare its include mask with
+     prev_incl; if it changed, reset exp/err and store the new mask.
+  2. Update exp / err (exact average while exp < 1/beta, moving average after).
+  3. Among fired clauses on the correct side (the action set), pick one leader:
+     exp > theta, err < eps0, at least one literal, fewest literals; ties are
+     broken uniformly at random (reservoir sampling).
+  4. The leader eats every other action-set clause that contains all of its
+     literals: weight moves to the leader, the eaten clause is switched off.
+
+action_buf must hold number_of_clauses ints. Returns the number of clauses eaten.
+*/
+int cb_subsumption(
+    unsigned int *ta_state,
+    int number_of_clauses,
+    int number_of_literals,
+    int number_of_state_bits,
+    unsigned int *clause_output,
+    int *clause_active,
+    int *correct_side,
+    int *alive,
+    long long *experience,
+    double *error,
+    unsigned int *prev_incl,
+    int *weights,
+    double beta,
+    long long theta,
+    double eps0,
+    int *action_buf
+)
+{
+	int number_of_ta_chunks = (number_of_literals - 1) / 32 + 1;
+	unsigned int last_filter = (number_of_literals % 32 != 0) ? ((1U << (number_of_literals % 32)) - 1) : 0xffffffff;
+	double inv_beta = 1.0 / beta;
+
+	int n_action = 0;
+	int leader = -1;
+	int leader_literals = INT_MAX;
+	int n_ties = 0;
+
+	for (int j = 0; j < number_of_clauses; ++j) {
+		if (!clause_output[j] || !clause_active[j] || !alive[j]) {
+			continue;
+		}
+
+		// 1. Include mask (top state bit of each TA chunk), change check, literal count
+		unsigned int *ta = &ta_state[(long)j * number_of_ta_chunks * number_of_state_bits];
+		unsigned int *prev = &prev_incl[(long)j * number_of_ta_chunks];
+		int changed = 0;
+		int literals = 0;
+		for (int k = 0; k < number_of_ta_chunks; ++k) {
+			unsigned int mask = ta[k * number_of_state_bits + number_of_state_bits - 1];
+			if (k == number_of_ta_chunks - 1) {
+				mask &= last_filter;
+			}
+			if (mask != prev[k]) {
+				prev[k] = mask;
+				changed = 1;
+			}
+			literals += __builtin_popcount(mask);
+		}
+		if (changed) {
+			experience[j] = 0;
+			error[j] = 0.0;
+		}
+
+		// 2. Scorecard update
+		experience[j] += 1;
+		double rate = ((double)experience[j] < inv_beta) ? 1.0 / (double)experience[j] : beta;
+		double outcome = correct_side[j] ? 0.0 : 1.0;
+		error[j] += rate * (outcome - error[j]);
+
+		if (!correct_side[j]) {
+			continue;
+		}
+
+		// 3. Action set and leader selection
+		action_buf[n_action++] = j;
+		if (experience[j] > theta && error[j] < eps0 && literals > 0) {
+			if (literals < leader_literals) {
+				leader = j;
+				leader_literals = literals;
+				n_ties = 1;
+			} else if (literals == leader_literals) {
+				n_ties++;
+				if (fast_rand() % n_ties == 0) {
+					leader = j;
+				}
+			}
+		}
+	}
+
+	if (leader < 0) {
+		return 0;
+	}
+
+	// 4. Leader eats action-set clauses containing all its literals: (g & ~b) == 0.
+	//    prev_incl now holds the current mask of every fired clause.
+	unsigned int *g = &prev_incl[(long)leader * number_of_ta_chunks];
+	long long weight_sum = 0;
+	int eaten = 0;
+	for (int i = 0; i < n_action; ++i) {
+		int b = action_buf[i];
+		if (b == leader) {
+			continue;
+		}
+		unsigned int *mb = &prev_incl[(long)b * number_of_ta_chunks];
+		int contains = 1;
+		for (int k = 0; k < number_of_ta_chunks; ++k) {
+			if (g[k] & ~mb[k]) {
+				contains = 0;
+				break;
+			}
+		}
+		if (contains) {
+			weight_sum += weights[b];
+			weights[b] = 0;
+			alive[b] = 0;
+			clause_active[b] = 0;
+			eaten++;
+		}
+	}
+	weights[leader] += (int)weight_sum;
+
+	return eaten;
+}

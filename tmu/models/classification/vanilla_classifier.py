@@ -60,7 +60,13 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
             feedback_rate_excluded_literals=1,
             literal_insertion_state=-1,
             seed=None,
-            use_minimal_feedback=False
+            use_minimal_feedback=False,
+            use_subsumption=False,
+            subsumption_theta=20,
+            subsumption_eps0=0.01,
+            subsumption_beta=0.2,
+            subsumption_stop_ratio=None,
+            subsumption_stop_patience=2
     ):
         super().__init__(
             number_of_clauses,
@@ -98,6 +104,21 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
         MultiWeightBankMixin.__init__(self, seed=seed)
         self.use_minimal_feedback = use_minimal_feedback
 
+        # XCS-style action-set subsumption (see mechanism_subsumption).
+        self.use_subsumption = use_subsumption
+        self.subsumption_theta = subsumption_theta  # experience must exceed this
+        self.subsumption_eps0 = subsumption_eps0    # error must be below this
+        self.subsumption_beta = subsumption_beta    # learning rate of the error estimate
+        # Auto-stop: once clauses eaten per epoch fall below stop_ratio * (peak eaten per epoch)
+        # for stop_patience consecutive epochs, subsumption is switched off for good.
+        # None disables auto-stop. Eaten clauses stay dead; survivors keep training normally.
+        self.subsumption_stop_ratio = subsumption_stop_ratio
+        self.subsumption_stop_patience = subsumption_stop_patience
+        self.subsumption_running = use_subsumption
+        self.sub_eaten_last_epoch = 0
+        self._sub_peak_eaten = 0
+        self._sub_slow_epochs = 0
+
         # These data structures cache the encoded data for the training and test sets. It also makes a fast-check if
         # training data has changed, and only re-encodes if it has.
         self.test_encoder_cache = DataEncoderCache(seed=self.seed)
@@ -129,6 +150,22 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
         self.negative_clauses = np.concatenate((np.zeros(self.number_of_clauses // 2, dtype=np.int32),
                                                 np.ones(self.number_of_clauses // 2, dtype=np.int32)))
 
+        if self.use_subsumption:
+            assert self.platform == "CPU", "use_subsumption is only implemented for platform='CPU'"
+            n_cls, n_cl = self.number_of_classes, self.number_of_clauses
+            cb = self.clause_banks[0]
+            # Scorecard per (class, clause).
+            self.sub_exp = np.zeros((n_cls, n_cl), dtype=np.int64)      # experience: times fired
+            self.sub_err = np.zeros((n_cls, n_cl), dtype=np.float64)    # error: moving avg of "fired wrongly"
+            self.sub_alive = np.ones((n_cls, n_cl), dtype=np.int32)     # 0 = subsumed (dead forever)
+            self.sub_prev_incl = np.zeros((n_cls, n_cl, cb.number_of_ta_chunks), dtype=np.uint32)
+            self.sub_eaten_count = 0
+            # Mask out padding bits of the last TA chunk.
+            rem = cb.number_of_literals % 32
+            self.sub_filter = np.full(cb.number_of_ta_chunks, 0xFFFFFFFF, dtype=np.uint32)
+            if rem != 0:
+                self.sub_filter[-1] = np.uint32((1 << rem) - 1)
+
     def init_num_classes(self, X: np.ndarray, Y: np.ndarray):
         return int(np.max(Y) + 1)
 
@@ -145,6 +182,15 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
     ):
         clause_a = self.positive_clauses if is_target else self.negative_clauses
         clause_b = self.negative_clauses if is_target else self.positive_clauses
+
+        if self.use_subsumption and self.subsumption_running:
+            # Runs before any feedback, so eaten clauses get no feedback / weight update.
+            self.mechanism_subsumption(
+                target=target,
+                clause_outputs=clause_outputs,
+                correct_side=clause_a,
+                clause_active=clause_active
+            )
 
         if self.weighted_clauses:
             if is_target:
@@ -204,6 +250,117 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
                 e=sample_idx,
                 target=0
             )
+
+    def _sub_include_masks(self, target: int, clause_idx: np.ndarray = None) -> np.ndarray:
+        """Include bitmask per clause, shape (clauses, ta_chunks). The include bit is the TA's top state bit.
+        With clause_idx, only those clauses are read (rows in the same order as clause_idx)."""
+        cb = self.clause_banks[target]
+        bank = cb.clause_bank.reshape(self.number_of_clauses, cb.number_of_ta_chunks, cb.number_of_state_bits_ta)
+        if clause_idx is None:
+            return bank[:, :, -1] & self.sub_filter
+        return bank[clause_idx, :, -1] & self.sub_filter
+
+    def mechanism_subsumption(
+            self,
+            target: int,
+            clause_outputs: np.ndarray,
+            correct_side: np.ndarray,
+            clause_active: np.ndarray
+    ):
+        """XCS-style action-set subsumption for one class on one sample.
+
+        1. Reset scorecards of fired clauses whose literals changed (they are a new rule now).
+        2. Update experience / error of every alive clause that fired.
+        3. Among the correctly firing clauses (action set), pick ONE approved leader
+           (exp > theta, error < eps0, fewest literals, ties random).
+        4. Leader eats every clause in the action set that contains all its literals:
+           weight moves to the leader, eaten clause is switched off forever.
+
+        Literal counts and containment are computed only for the action set, and only
+        once some clause in it is approved.
+        """
+        exp = self.sub_exp[target]
+        err = self.sub_err[target]
+        alive = self.sub_alive[target]
+        beta = self.subsumption_beta
+
+        # 2a. Which clauses fired (no masks needed for this)
+        fired = (clause_outputs > 0) & (clause_active[target] > 0) & (alive > 0)
+        if not fired.any():
+            return
+        fired_idx = np.flatnonzero(fired)
+
+        # 1. Reset on literal change, checked only for fired clauses: exp/err are only
+        #    read or updated for fired clauses, so a clause that changed while silent
+        #    is caught the next time it fires, before its scorecard is used.
+        incl_f = self._sub_include_masks(target, fired_idx)  # (n_fired, ta_chunks)
+        prev = self.sub_prev_incl[target]
+        changed_pos = np.flatnonzero(np.any(incl_f != prev[fired_idx], axis=1))
+        if changed_pos.size:
+            changed = fired_idx[changed_pos]
+            exp[changed] = 0
+            err[changed] = 0.0
+            prev[changed] = incl_f[changed_pos]
+
+        # 2b. Scorecard update for clauses that fired
+        outcome = np.where(correct_side > 0, 0.0, 1.0)  # 0 = right, 1 = wrong
+        exp[fired] += 1
+        e = exp[fired]
+        rate = np.where(e < 1.0 / beta, 1.0 / e, beta)  # exact average early, moving average after
+        err[fired] += rate * (outcome[fired] - err[fired])
+
+        # 3. Pick one leader among correctly firing, approved clauses.
+        #    Positions below (a, gi, ...) index into action_idx, not into all clauses.
+        action_pos = np.flatnonzero(correct_side[fired_idx] > 0)  # positions within fired_idx
+        action_idx = fired_idx[action_pos]
+        exp_ok = (exp[action_idx] > self.subsumption_theta) & (err[action_idx] < self.subsumption_eps0)
+        if not exp_ok.any():
+            return  # early exit: no approved clause, nothing else to compute
+        incl_a = incl_f[action_pos]  # masks for action set only (reuses the read from step 1)
+        n_lits = np.bitwise_count(incl_a).sum(axis=1)
+        candidates = np.flatnonzero(exp_ok & (n_lits > 0))
+        if candidates.size == 0:
+            return
+        fewest = n_lits[candidates].min()
+        leaders = candidates[n_lits[candidates] == fewest]
+        gi = leaders[self.rng.randint(len(leaders))]
+        g = action_idx[gi]
+
+        # 4. Leader eats action-set clauses that contain all of its literals: (incl[g] & ~incl[b]) == 0
+        contains_g = ~np.any(incl_a[gi] & ~incl_a, axis=1)
+        contains_g[gi] = False
+        eaten = action_idx[contains_g]
+        if eaten.size == 0:
+            return
+
+        weights = self.weight_banks[target].get_weights()  # modified in place (shared with C)
+        weights[g] += weights[eaten].sum()
+        weights[eaten] = 0
+        alive[eaten] = 0
+        clause_active[target][eaten] = 0
+        self.sub_eaten_count += int(eaten.size)
+
+    def stop_subsumption(self):
+        """Switch subsumption off for good. Already eaten clauses stay off."""
+        self.subsumption_running = False
+
+    def _update_subsumption_stop(self, eaten_this_epoch: int):
+        self.sub_eaten_last_epoch = eaten_this_epoch
+        self._sub_peak_eaten = max(self._sub_peak_eaten, eaten_this_epoch)
+        if self.subsumption_stop_ratio is None or self._sub_peak_eaten == 0:
+            return
+        if eaten_this_epoch < self.subsumption_stop_ratio * self._sub_peak_eaten:
+            self._sub_slow_epochs += 1
+        else:
+            self._sub_slow_epochs = 0
+        if self._sub_slow_epochs >= self.subsumption_stop_patience:
+            self.stop_subsumption()
+
+    def number_of_active_clauses(self) -> int:
+        """Clauses not removed by subsumption, over all classes."""
+        if not self.use_subsumption or not self.initialized:
+            return self.number_of_classes * self.number_of_clauses if self.initialized else 0
+        return int(self.sub_alive.sum())
 
     def mechanism_clause_sum(
             self,
@@ -396,11 +553,16 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
 
 
         clause_active: np.ndarray = self.mechanism_clause_active()
+        if self.use_subsumption:
+            clause_active *= self.sub_alive  # subsumed clauses stay off across epochs
         literal_active: np.ndarray = self.mechanism_literal_active()
 
         sample_indices: np.ndarray = np.arange(X.shape[0])
         if shuffle:
             self.rng.shuffle(sample_indices)
+
+        sub_running_at_start = self.use_subsumption and self.subsumption_running
+        eaten_at_start = self.sub_eaten_count if self.use_subsumption else 0
 
         for sample_idx in sample_indices:
             target: int = Y[sample_idx]
@@ -418,6 +580,9 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
             if "update_p" in metrics:
                 self.metrics.add_scalar(group="update_p", key=target, value=history["update_p_target"])
                 self.metrics.add_scalar(group="update_p", key=target, value=history["update_p_not_target"])
+
+        if sub_running_at_start:
+            self._update_subsumption_stop(self.sub_eaten_count - eaten_at_start)
 
         return self.metrics.export(
             mean=True,

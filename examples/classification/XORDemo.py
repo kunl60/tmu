@@ -36,7 +36,13 @@ def main(args):
         max_included_literals=args.max_included_literals,
         platform=args.platform,
         weighted_clauses=args.weighted_clauses,
-        use_minimal_feedback=args.use_minimal_feedback
+        use_minimal_feedback=args.use_minimal_feedback,
+        use_subsumption=args.use_subsumption,
+        subsumption_theta=args.subsumption_theta,
+        subsumption_eps0=args.subsumption_eps0,
+        subsumption_beta=args.subsumption_beta,
+        subsumption_stop_ratio=args.subsumption_stop_ratio,
+        subsumption_stop_patience=args.subsumption_stop_patience
     )
 
     _LOGGER.info(f"Running {TMClassifier} for {args.epochs}")
@@ -56,7 +62,10 @@ def main(args):
         experiment_results["test_time"].append(benchmark2.elapsed())
 
         _LOGGER.info(f"Epoch: {epoch + 1}, Accuracy: {result:.2f}, Training Time: {benchmark1.elapsed():.2f}s, "
-                     f"Testing Time: {benchmark2.elapsed():.2f}s")
+                     f"Testing Time: {benchmark2.elapsed():.2f}s, "
+                     f"Active clauses: {tm.number_of_active_clauses()}, "
+                     f"Eaten this epoch: {tm.sub_eaten_last_epoch}, "
+                     f"Subsumption on: {tm.subsumption_running}")
         
     tm.save_clauses_txt("clauses_final.txt")
 
@@ -64,14 +73,20 @@ def main(args):
 
 def default_args(**kwargs):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--num_clauses", default=10, type=int)
-    parser.add_argument("--T", default=10, type=int)
+    parser.add_argument("--num_clauses", default=1000, type=int)
+    parser.add_argument("--T", default=1000, type=int)
     parser.add_argument("--s", default=10.0, type=float)
     parser.add_argument("--max_included_literals", default=32, type=int)
     parser.add_argument("--platform", default="CPU", type=str)
     parser.add_argument("--weighted_clauses", default=True, type=bool)
     parser.add_argument("--epochs", default=60, type=int)
     parser.add_argument("--use_minimal_feedback", default=False, type=bool)
+    parser.add_argument("--use_subsumption", default=True, type=lambda v: v.lower() in ("1", "true", "yes"))
+    parser.add_argument("--subsumption_theta", default=20, type=int)
+    parser.add_argument("--subsumption_eps0", default=0.01, type=float)
+    parser.add_argument("--subsumption_beta", default=0.2, type=float)
+    parser.add_argument("--subsumption_stop_ratio", default=0.1, type=float)
+    parser.add_argument("--subsumption_stop_patience", default=2, type=int)
     args = parser.parse_args()
     for key, value in kwargs.items():
         if key in args.__dict__:
