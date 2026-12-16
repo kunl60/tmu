@@ -81,6 +81,20 @@ class TMRegressor(TMBaseModel, SingleClauseBankMixin, SingleWeightBankMixin):
         self.max_y = np.max(Y)
         self.min_y = np.min(Y)
 
+    def set_cycle_p(self, p_features):
+        """Cycle pressure for structure learning, one probability per input feature (bit) of X, or None for off.
+
+        With probability p_features[f], Type Ia feedback on feature f's literals (f and its negation) becomes
+        Type Ib, and Type II on them is skipped. Needs a CPU clause bank, so call it after the first fit.
+        """
+        assert getattr(self, "clause_bank", None) is not None, "call set_cycle_p after the first fit"
+        assert hasattr(self.clause_bank, "set_cycle_p"), "set_cycle_p is only implemented for the CPU clause bank"
+        if p_features is None:
+            self.clause_bank.set_cycle_p(None)
+            return
+        p = np.asarray(p_features, dtype=np.float32)
+        self.clause_bank.set_cycle_p(np.concatenate([p, p]))  # literals: features, then their negations
+
     def fit(self, X, Y, shuffle=True, *args, **kwargs):
         self.init(X, Y)
 

@@ -355,6 +355,157 @@ void cb_type_i_feedback(
 	}
 }
 
+/* Cycle pressure, for structure learning with one TM per variable (as YTM-1 guided/cycle.c).
+ * push[k]: bit l set with probability cycle_p[k*32 + l], drawn fresh for every clause. */
+static void cb_draw_push_mask(unsigned int *push, float *cycle_p, int number_of_literals, unsigned int number_of_ta_chunks)
+{
+	for (unsigned int k = 0; k < number_of_ta_chunks; ++k) {
+		unsigned int mask = 0;
+		for (int b = 0; b < 32; ++b) {
+			int l = k*32 + b;
+			if (l >= number_of_literals) {
+				break;
+			}
+			float p = cycle_p[l];
+			if (p > 0.0f && ((float)fast_rand())/((float)FAST_RAND_MAX) < p) {
+				mask |= (1u << b);
+			}
+		}
+		push[k] = mask;
+	}
+}
+
+/* Type I feedback with cycle pressure: when a clause gets Type Ia, each literal l that is 1 (and so would be
+ * reinforced) gets Type Ib instead (decrement, with probability 1/s when s > 1) with probability cycle_p[l].
+ * Everything else is as cb_type_i_feedback; with cycle_p all zero it is cb_type_i_feedback. */
+void cb_type_i_feedback_cycle(
+        unsigned int *ta_state,
+        unsigned int *feedback_to_ta,
+        unsigned int *output_one_patches,
+        int number_of_clauses,
+        int number_of_literals,
+        int number_of_state_bits,
+        int number_of_patches,
+        float update_p,
+        float s,
+        unsigned int boost_true_positive_feedback,
+        unsigned int reuse_random_feedback,
+        unsigned int max_included_literals,
+        unsigned int *clause_active,
+        unsigned int *literal_active,
+        unsigned int *Xi,
+        float *cycle_p
+)
+{
+	unsigned int filter;
+	if (((number_of_literals) % 32) != 0) {
+		filter  = (~(0xffffffff << ((number_of_literals) % 32)));
+	} else {
+		filter = 0xffffffff;
+	}
+	unsigned int number_of_ta_chunks = (number_of_literals-1)/32 + 1;
+	unsigned int push[number_of_ta_chunks];
+
+	if (reuse_random_feedback && s > 1.0) {
+		cb_initialize_random_streams(feedback_to_ta, number_of_literals, number_of_ta_chunks, s);
+	}
+
+	for (int j = 0; j < number_of_clauses; ++j) {
+		if ((((float)fast_rand())/((float)FAST_RAND_MAX) > update_p) || (!clause_active[j])) {
+			continue;
+		}
+
+		unsigned int clause_pos = j*number_of_ta_chunks*number_of_state_bits;
+
+		unsigned int clause_output;
+		unsigned int clause_patch;
+
+		cb_calculate_clause_output_feedback(&ta_state[clause_pos], output_one_patches, &clause_output, &clause_patch, number_of_ta_chunks, number_of_state_bits, filter, number_of_patches, literal_active, Xi);
+
+		if (!reuse_random_feedback && s > 1.0) {
+			cb_initialize_random_streams(feedback_to_ta, number_of_literals, number_of_ta_chunks, s);
+		}
+
+		if (clause_output && cb_number_of_include_actions(ta_state, j, number_of_literals, number_of_state_bits) <= max_included_literals) {
+			// Type Ia Feedback, with pushed literals turned into Type Ib
+			cb_draw_push_mask(push, cycle_p, number_of_literals, number_of_ta_chunks);
+			for (int k = 0; k < number_of_ta_chunks; ++k) {
+				unsigned int ta_pos = k*number_of_state_bits;
+				unsigned int x = Xi[clause_patch*number_of_ta_chunks + k];
+
+				if (boost_true_positive_feedback == 1) {
+					cb_inc(&ta_state[clause_pos + ta_pos], literal_active[k] & x & (~push[k]), number_of_state_bits);
+				} else {
+					cb_inc(&ta_state[clause_pos + ta_pos], literal_active[k] & x & (~push[k]) & (~feedback_to_ta[k]), number_of_state_bits);
+				}
+
+				if (s > 1.0) {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k] & ((~x) | push[k]) & feedback_to_ta[k], number_of_state_bits);
+				} else {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k] & ((~x) | push[k]), number_of_state_bits);
+				}
+			}
+		} else {
+			// Type Ib Feedback
+			for (int k = 0; k < number_of_ta_chunks; ++k) {
+				unsigned int ta_pos = k*number_of_state_bits;
+
+				if (s > 1.0) {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k] & feedback_to_ta[k], number_of_state_bits);
+				} else {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k], number_of_state_bits);
+				}
+			}
+		}
+	}
+}
+
+/* Type II feedback with cycle pressure: the include increment of literal l is skipped with probability
+ * cycle_p[l], so Type II cannot pull a pushed variable back in. With cycle_p all zero it is cb_type_ii_feedback. */
+void cb_type_ii_feedback_cycle(
+        unsigned int *ta_state,
+        unsigned int *output_one_patches,
+        int number_of_clauses,
+        int number_of_literals,
+        int number_of_state_bits,
+        int number_of_patches,
+        float update_p,
+        unsigned int *clause_active,
+        unsigned int *literal_active,
+        unsigned int *Xi,
+        float *cycle_p
+)
+{
+	unsigned int filter;
+	if (((number_of_literals) % 32) != 0) {
+		filter  = (~(0xffffffff << ((number_of_literals) % 32)));
+	} else {
+		filter = 0xffffffff;
+	}
+	unsigned int number_of_ta_chunks = (number_of_literals-1)/32 + 1;
+	unsigned int push[number_of_ta_chunks];
+
+	for (int j = 0; j < number_of_clauses; j++) {
+		if ((((float)fast_rand())/((float)FAST_RAND_MAX) > update_p) || (!clause_active[j])) {
+			continue;
+		}
+
+		unsigned int clause_pos = j*number_of_ta_chunks*number_of_state_bits;
+
+		unsigned int clause_output;
+		unsigned int clause_patch;
+		cb_calculate_clause_output_feedback(&ta_state[clause_pos], output_one_patches, &clause_output, &clause_patch, number_of_ta_chunks, number_of_state_bits, filter, number_of_patches, literal_active, Xi);
+
+		if (clause_output) {
+			cb_draw_push_mask(push, cycle_p, number_of_literals, number_of_ta_chunks);
+			for (int k = 0; k < number_of_ta_chunks; ++k) {
+				unsigned int ta_pos = k*number_of_state_bits;
+				cb_inc(&ta_state[clause_pos + ta_pos], literal_active[k] & (~Xi[clause_patch*number_of_ta_chunks + k]) & (~push[k]), number_of_state_bits);
+			}
+		}
+	}
+}
+
 /* Type I feedback that demotes clauses with partial or full overlap with the minimal literal set.
  *
  * Algorithm:

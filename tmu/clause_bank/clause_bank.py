@@ -37,6 +37,8 @@ class ClauseBank(BaseClauseBank):
     ptr_output_one_patches = None  # _cffi_backend._CDataBase
     ptr_literal_clause_count = None  # _cffi_backend._CDataBase
     ptr_actions = None  # _cffi_backend._CDataBase
+    cycle_p = None  # np.ndarray (number_of_literals,) float32, or None
+    ptr_cycle_p = None  # _cffi_backend._CDataBase
 
     def __init__(
             self,
@@ -234,6 +236,18 @@ class ClauseBank(BaseClauseBank):
 
         return self.clause_output_patchwise
 
+    def set_cycle_p(self, cycle_p):
+        """Cycle pressure per literal (structure learning): with probability cycle_p[l], Type Ia on literal l
+        becomes Type Ib and Type II on l is skipped. None turns it off."""
+        if cycle_p is None:
+            self.cycle_p = None
+            self.ptr_cycle_p = None
+            return
+        cycle_p = np.ascontiguousarray(cycle_p, dtype=np.float32)
+        assert cycle_p.shape == (self.number_of_literals,), f"cycle_p needs {self.number_of_literals} entries"
+        self.cycle_p = cycle_p  # keep the array alive for the pointer
+        self.ptr_cycle_p = ffi.cast("float *", self.cycle_p.ctypes.data)
+
     def type_i_feedback(
         self,
         update_p,
@@ -245,7 +259,7 @@ class ClauseBank(BaseClauseBank):
         ptr_xi = ffi.cast("unsigned int *", encoded_X[e, :].ctypes.data)
         ptr_clause_active = ffi.cast("unsigned int *", clause_active.ctypes.data)
         ptr_literal_active = ffi.cast("unsigned int *", literal_active.ctypes.data)
-        lib.cb_type_i_feedback(
+        args = (
             self.ptr_ta_state,
             self.ptr_feedback_to_ta,
             self.ptr_output_one_patches,
@@ -262,6 +276,10 @@ class ClauseBank(BaseClauseBank):
             ptr_literal_active,
             ptr_xi
         )
+        if self.cycle_p is None:
+            lib.cb_type_i_feedback(*args)
+        else:
+            lib.cb_type_i_feedback_cycle(*args, self.ptr_cycle_p)
 
         self.incremental_clause_evaluation_initialized = False
 
@@ -307,7 +325,7 @@ class ClauseBank(BaseClauseBank):
         ptr_clause_active = ffi.cast("unsigned int *", clause_active.ctypes.data)
         ptr_literal_active = ffi.cast("unsigned int *", literal_active.ctypes.data)
 
-        lib.cb_type_ii_feedback(
+        args = (
             self.ptr_ta_state,
             self.ptr_output_one_patches,
             self.number_of_clauses,
@@ -319,6 +337,10 @@ class ClauseBank(BaseClauseBank):
             ptr_literal_active,
             ptr_xi
         )
+        if self.cycle_p is None:
+            lib.cb_type_ii_feedback(*args)
+        else:
+            lib.cb_type_ii_feedback_cycle(*args, self.ptr_cycle_p)
 
         self.incremental_clause_evaluation_initialized = False
 
