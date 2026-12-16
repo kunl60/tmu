@@ -107,6 +107,18 @@ void cb_type_ii_feedback_cycle(
     float *cycle_p
 );
 
+void cb_lms_weights(
+    unsigned char *clause_outputs,
+    double *target,
+    unsigned int *order,
+    double *weights,
+    double *average,
+    int number_of_models,
+    int number_of_samples,
+    int number_of_clauses,
+    double lr
+);
+
 void cb_type_iii_feedback(
     unsigned int *ta_state,
     unsigned int *ind_state,

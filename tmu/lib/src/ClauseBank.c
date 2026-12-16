@@ -506,6 +506,79 @@ void cb_type_ii_feedback_cycle(
 	}
 }
 
+/* One pass of normalized LMS on the clause weights, for each of number_of_models sets of clause outputs (structure
+ * learning, TMNodeGraph.drop_strength).
+ *
+ * clause_outputs: (models, samples, clauses), 1 where the clause fires
+ * target:         (samples), in votes
+ * order:          (samples), the order in which the samples are visited
+ * weights:        (clauses), the starting weights, the same for every model
+ * average:        (models, clauses), out: the weights averaged over the second half of the pass
+ *
+ * For each sample, error = target - sum of the weights of the firing clauses, and every firing clause's weight moves by
+ * lr * error / (number of firing clauses + 1). About half the clauses fire, so every loop runs over all clauses
+ * without branches (w[k] += delta * c[k]), which the compiler vectorizes. */
+void cb_lms_weights(
+        unsigned char *clause_outputs,
+        double *target,
+        unsigned int *order,
+        double *weights,
+        double *average,
+        int number_of_models,
+        int number_of_samples,
+        int number_of_clauses,
+        double lr
+)
+{
+	int first = number_of_samples / 2; // the first step whose weights are averaged
+	double *w = (double *)malloc(sizeof(double) * number_of_clauses);
+
+	for (int m = 0; m < number_of_models; ++m) {
+		double *sum = &average[(size_t)m * number_of_clauses];
+		for (int k = 0; k < number_of_clauses; ++k) {
+			w[k] = weights[k];
+			sum[k] = 0.0;
+		}
+
+		for (int step = 0; step < number_of_samples; ++step) {
+			unsigned int e = order[step];
+			unsigned char *c = &clause_outputs[((size_t)m * number_of_samples + e) * number_of_clauses];
+
+			// four partial sums, so that the additions do not each wait for the one before
+			int count = 0;
+			double p0 = 0.0, p1 = 0.0, p2 = 0.0, p3 = 0.0;
+			int k = 0;
+			for (; k + 4 <= number_of_clauses; k += 4) {
+				p0 += c[k] * w[k];
+				p1 += c[k + 1] * w[k + 1];
+				p2 += c[k + 2] * w[k + 2];
+				p3 += c[k + 3] * w[k + 3];
+				count += c[k] + c[k + 1] + c[k + 2] + c[k + 3];
+			}
+			for (; k < number_of_clauses; ++k) {
+				p0 += c[k] * w[k];
+				count += c[k];
+			}
+			double delta = lr * (target[e] - ((p0 + p1) + (p2 + p3))) / (count + 1);
+
+			for (k = 0; k < number_of_clauses; ++k) {
+				w[k] += delta * c[k];
+			}
+			if (step >= first) {
+				for (k = 0; k < number_of_clauses; ++k) {
+					sum[k] += w[k];
+				}
+			}
+		}
+
+		for (int k = 0; k < number_of_clauses; ++k) {
+			sum[k] /= (number_of_samples - first);
+		}
+	}
+
+	free(w);
+}
+
 /* Type I feedback that demotes clauses with partial or full overlap with the minimal literal set.
  *
  * Algorithm:

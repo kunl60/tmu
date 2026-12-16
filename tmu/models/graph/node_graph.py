@@ -39,6 +39,7 @@ import numpy as np
 from scipy.linalg import expm
 
 from tmu.models.regression.vanilla_regressor import TMRegressor
+from tmu.tmulib import ffi, lib
 
 FEEDBACK = ("posthoc", "objective", "cycle", "none")
 
@@ -263,18 +264,20 @@ class TMNodeGraph:
         Every model starts from the TM's current weights. For each sample, the weights of the clauses that fire move
         by lr * error / (number of firing clauses + 1), with the error in votes; the literals are not changed.
         Returns the weights averaged over the second half of the pass, which removes most of the step noise.
+        The pass runs in C (cb_lms_weights in ClauseBank.c).
         """
-        C = C.astype(np.float64)
-        w = np.repeat(np.asarray(weights, dtype=np.float64)[None], len(C), axis=0)
-        w_sum, n = np.zeros_like(w), C.shape[1]
+        models, n, clauses = C.shape
+        C = np.ascontiguousarray(C)
+        C = C.view(np.uint8) if C.dtype == np.bool_ else C.astype(np.uint8)  # bool is one byte: no copy
+        target = np.ascontiguousarray(target, dtype=np.float64)
         # fixed order, so the strengths of one epoch do not depend on a random shuffle
-        for step, e in enumerate(np.random.default_rng(0).permutation(n)):
-            c = C[:, e]
-            error = target[e] - (w * c).sum(axis=1)
-            w += (lr * error / (c.sum(axis=1) + 1))[:, None] * c
-            if step >= n // 2:
-                w_sum += w
-        return w_sum / (n - n // 2)
+        order = np.ascontiguousarray(np.random.default_rng(0).permutation(n), dtype=np.uint32)
+        weights = np.ascontiguousarray(weights, dtype=np.float64)
+        average = np.zeros((models, clauses), dtype=np.float64)
+        lib.cb_lms_weights(ffi.cast("unsigned char *", C.ctypes.data), ffi.cast("double *", target.ctypes.data),
+                           ffi.cast("unsigned int *", order.ctypes.data), ffi.cast("double *", weights.ctypes.data),
+                           ffi.cast("double *", average.ctypes.data), models, n, clauses, lr)
+        return average
 
     # ------------------------------------------------------------------ forget pressure
 
