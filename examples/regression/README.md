@@ -99,6 +99,9 @@ edge. A penalty C builds up on the edge if it is the weaker one, and the feedbac
 C[i, j] += cycle_lr * (way_back - W[i, j]) / (way_back + W[i, j])
 ```
 
+With `--cycle_decay`, C falls by `cycle_lr` per epoch once there is no way back any more, so an edge that was closed by
+mistake can return. It is off by default: it finds more true edges in dense graphs, but adds false ones in sparse graphs.
+
 **5. Shuffling** (`--feedback shuffle` and `cycle_shuffle`). P is learned as in step 2, but g is measured by giving x_i its value from a random
 training sample, instead of ignoring its literals. A small random group of other variables, at most a share `shuffle_q`
 of them, is shuffled at the same time. `shuffle` has no cycle penalty; `cycle_shuffle` adds the one of step 4, computed from the
@@ -121,6 +124,7 @@ For a DAG, call `break_cycles(tm.strength_, tm.edges_)`, which removes the weake
 | `--min_gain` | 0.05 | relative error rise an edge must be worth. Lower finds weaker edges, but adds false ones |
 | `--gradient_lr` | 1.0 | step size of P |
 | `--cycle_lr` | 0.2 | with `cycle` and `cycle_shuffle`: step size of the cycle penalty |
+| `--cycle_decay` | off | with `cycle` and `cycle_shuffle`: let the cycle penalty fall again, see step 4. For dense graphs, together with `--min_gain 0.01` |
 | `--shuffle_q` | 0.03 | with `shuffle` and `cycle_shuffle`: largest share of the other variables shuffled at the same time |
 | `--s` | 1.0 | TM specificity. Keep it low: literals of closed edges only leave through Type Ib feedback |
 | `--no-bipolar` | off | use positive clauses only. Not recommended, since every variable then tends to look needed |

@@ -109,7 +109,6 @@ class TMRegressor(TMBaseModel, SingleClauseBankMixin, SingleWeightBankMixin):
         assert 0 <= drop_shuffle_q < 1, "drop_shuffle_q must be in [0, 1)"
         self.drop_measure, self.drop_shuffle_q = drop_measure, drop_shuffle_q
         self.drop_p = None
-        self.drop_norm = None  # set by TMNodeGraph.refine: g_v is relative to this error (squared units of Y), not the running error
         self.bipolar = bipolar
         self.group_of_feature = None if group_of_feature is None else np.asarray(group_of_feature, dtype=np.int64)
         self.group_penalty = group_penalty
@@ -250,7 +249,7 @@ class TMRegressor(TMBaseModel, SingleClauseBankMixin, SingleWeightBankMixin):
         variable; v is masked out when u[v] < drop_p[v]."""
         dropped = np.ascontiguousarray(u < self.drop_p, dtype=np.uint32)
         gain_before = self.drop_gain_sum.copy()
-        norm = self.drop_mse if self.drop_norm is None else self.drop_norm * (self.T / max(self.scale_y, 1e-12)) ** 2
+        norm = self.drop_mse
         lib.cb_drop_update(
             self.clause_bank.ptr_ta_state, self.number_of_clauses, self.clause_bank.number_of_literals,
             self.clause_bank.number_of_state_bits_ta, ffi.cast("unsigned int *", literal_active.ctypes.data),
@@ -272,7 +271,7 @@ class TMRegressor(TMBaseModel, SingleClauseBankMixin, SingleWeightBankMixin):
         sample; donor: the training row that each variable's shuffled value comes from."""
         X = self.encoded_X_train
         gain_before = self.drop_gain_sum.copy()
-        norm = self.drop_mse if self.drop_norm is None else self.drop_norm * (self.T / max(self.scale_y, 1e-12)) ** 2
+        norm = self.drop_mse
         lib.cb_shuffle_update(
             self.clause_bank.ptr_ta_state, self.number_of_clauses, self.clause_bank.number_of_literals,
             self.clause_bank.number_of_state_bits_ta, ffi.cast("unsigned int *", literal_active.ctypes.data),

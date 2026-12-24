@@ -35,8 +35,6 @@ acyclic: when TM_j needs x_i and TM_i needs x_j, both i->j and j->i are in it, a
 feedback="cycle_shuffle" is "shuffle" plus the cycle penalty of "cycle": g_i, and so P and W, come from shuffling, and
 the pressure is max(P, C), with C built up from the shuffled W.
 
-refine(), after training with any feedback, searches over variable orders with refitted TMs and makes graph_ a DAG.
-
 The forget pressure works inside the clause feedback (ClauseBank.set_cycle_p): with probability P[i, j], Type Ia
 does not reinforce x_i's literals in TM_j and Type II on them is skipped. Their state stays where it is, so they leave
 only through Type Ib, when the clause does not fire: a small s (1.0) makes that fast. It needs the CPU clause bank.
@@ -93,8 +91,8 @@ class TMNodeGraph:
             gradient_lr=2.0,
             bipolar=True,
             cycle_lr=0.2,
+            cycle_decay=False,
             shuffle_q=0.5,
-            warmup=10,
             **tm_kwargs
     ):
         """
@@ -109,9 +107,10 @@ class TMNodeGraph:
         gradient_lr: the step on P per epoch, spread over its samples.
         bipolar: two clause polarities in every TM, half the clauses vote +, half - (TMRegressor bipolar).
         cycle_lr: for feedback="cycle" and "cycle_shuffle", the largest step on the cycle penalty C per epoch.
+        cycle_decay: lower C again on edges that can no longer close a cycle (see _update_cycle_penalty). Finds more
+            true edges in dense graphs, but adds false ones in sparse graphs.
         shuffle_q: for feedback="shuffle" and "cycle_shuffle", the largest share of the other variables shuffled along
             with x_i, in [0, 1).
-        warmup: the edges after this many epochs are candidates for refine, along with the final ones.
         """
         assert feedback in FEEDBACK, f"feedback must be one of {FEEDBACK}"
         assert strength in STRENGTH, f"strength must be one of {STRENGTH}"
@@ -123,11 +122,8 @@ class TMNodeGraph:
         self.strength = strength
         self.bins, self.validation_fraction, self.seed = bins, validation_fraction, seed
         self.gradient_lr, self.bipolar, self.cycle_lr = gradient_lr, bipolar, cycle_lr
+        self.cycle_decay = cycle_decay
         self.shuffle_q = shuffle_q
-        self.warmup = warmup
-        self.support_ = None  # the edges after warmup epochs: candidates for refine
-        self.refined_ = None  # the DAG found by refine
-        self.refine_scores_ = None  # the objective at the start of refine and after each accepted move
         self._rng = np.random.default_rng(seed)
         self.tm_kwargs = tm_kwargs
         self.P_ = None  # the learned penalties, P_[i, j] on x_i's literals in TM_j
@@ -154,10 +150,8 @@ class TMNodeGraph:
             for j, tm in enumerate(self.tms):
                 tm.drop_lr = self.gradient_lr
                 tm.fit(X_tr[j], Y_tr[:, j])
-            self._W = self._errors = self.refined_ = None
+            self._W = self._errors = None
             self.P_ = self._online_P()
-            if self.epoch == self.warmup:
-                self.support_ = self.edges_
             self.apply_penalty(self.penalty())
         return self
 
@@ -190,9 +184,8 @@ class TMNodeGraph:
     @property
     def graph_(self):
         """The learned graph, graph_[i, j] = 1 for the edge i->j: edges_ itself, for every feedback. No edge is
-        deleted to break cycles, so it may have some; break_cycles(strength_, edges_) gives a DAG. After refine() it is
-        the DAG that refine found."""
-        return self.edges_ if self.refined_ is None else self.refined_
+        deleted to break cycles, so it may have some; break_cycles(strength_, edges_) gives a DAG."""
+        return self.edges_
 
     # ------------------------------------------------------------------ data
 
@@ -327,7 +320,9 @@ class TMNodeGraph:
         edges that pay for themselves (relative rise >= min_gain) and have an open gate. An edge weaker than its way
         back gains penalty until it leaves TM_j, a stronger one loses it, so of a 2-cycle the stronger direction stays.
         The step depends only on the edge and its own way back, not on the other cycles of the graph, and C_ is kept
-        across epochs: an edge needs several epochs of high pressure to leave the clauses.
+        across epochs: an edge needs several epochs of high pressure to leave the clauses. With cycle_decay, C_ falls
+        by cycle_lr per epoch where there is no way back any more: i->j cannot close a cycle then, so an edge that was
+        closed because of a wrong edge elsewhere on its cycle can return.
         """
         if self.C_ is None:
             self.C_ = np.zeros((self.d, self.d))
@@ -336,87 +331,9 @@ class TMNodeGraph:
         on_cycle = (back > 0) & (W > 0)
         np.fill_diagonal(on_cycle, False)
         step = np.where(on_cycle, (back - W) / np.maximum(back + W, 1e-12), 0.0)
+        if self.cycle_decay:
+            step = np.where(back > 0, step, -1.0)
         self.C_ = np.clip(self.C_ + self.cycle_lr * step, 0.0, 1.0)
-
-    # ------------------------------------------------------------------ search over orders
-
-    def _fit_subset(self, j, parents, epochs, norm=None, gates=False):
-        """A new TM for x_j from the given variables only. gates=True: the variables whose gate stays open.
-        Otherwise the MSE on the validation data."""
-        X_tr, Y_tr, X_va, Y_va = self._data[1]
-        parents = sorted(parents)
-        if not parents:
-            return frozenset() if gates else float(np.mean((Y_va[:, j] - Y_tr[:, j].mean()) ** 2))
-        cols = np.concatenate([np.arange(self.cols[j][i].start, self.cols[j][i].stop) for i in parents])
-        var = np.concatenate([np.full(len(self.cuts_[i]), k) for k, i in enumerate(parents)])
-        kwargs = dict(drop_of_feature=var, drop_cost=self.min_gain) if gates else {}
-        tm = TMRegressor(self.number_of_clauses, self.T, self.s, platform=self.platform,
-                         weighted_clauses=self.weighted_clauses, max_included_literals=self.max_included_literals,
-                         seed=None if self.seed is None else self.seed + 1 + j, bipolar=self.bipolar,
-                         **kwargs, **self.tm_kwargs)
-        X, X_val = np.ascontiguousarray(X_tr[j][:, cols]), X_va[j][:, cols]
-        if gates:
-            tm.drop_lr, tm.drop_norm = self.gradient_lr, norm
-        for _ in range(epochs):
-            tm.fit(X, Y_tr[:, j])
-            if gates:
-                tm.set_cycle_p(tm.drop_p[var])
-        if gates:
-            return frozenset(i for k, i in enumerate(parents) if tm.drop_p[k] < 0.5 and tm.drop_gain_[k] > 0)
-        included = tm.clause_bank.get_literals().astype(np.float32)
-        pos, neg = np.hsplit(included, 2)
-        fires = (pos.sum(axis=1) + X_val.astype(np.float32) @ (neg - pos).T) == 0
-        votes = np.clip((fires @ tm.weight_bank.get_weights()).astype(np.int32), *tm.vote_range())
-        return float(np.mean((tm.decode_votes(votes) - Y_va[:, j]) ** 2))
-
-    def refine(self, epochs=20, max_moves=100):
-        """Search over variable orders from the learned graph, for any feedback. The parents of x_j are chosen by the
-        gates of a new TM among its candidates (linked to x_j in edges_ or support_) that come before it in the order;
-        then another TM fitted on those parents gives its validation error. The objective, on the validation
-        data, is min_gain * (number of edges) + sum_j log MSE_j for strength="ratio" (Gaussian noise, variances may
-        differ), or + d * log(mean_j MSE_j) for strength="raw" (equal noise variances). A move puts one of two linked variables on the other side of the
-        other; it is kept only if the objective falls. Ends in a local optimum, not always the best order.
-        The validation data select the graph, so they are not a test set afterwards."""
-        E = self.edges_
-        S = E if self.support_ is None else E | self.support_
-        S = (S | S.T).astype(bool)
-        norm = float(np.mean(self.validation_error_)) if self.strength == "raw" else None
-        chosen, error = {}, {}
-
-        def evaluate(order):
-            G, mse, before = np.zeros((self.d, self.d), dtype=int), np.zeros(self.d), set()
-            for j in order:
-                candidates = frozenset(i for i in before if S[i, j])
-                if (j, candidates) not in chosen:
-                    chosen[j, candidates] = self._fit_subset(j, candidates, epochs, norm, gates=True)
-                parents = chosen[j, candidates]
-                if (j, parents) not in error:
-                    error[j, parents] = self._fit_subset(j, parents, epochs)
-                G[list(parents), j] = 1
-                mse[j] = error[j, parents]
-                before.add(j)
-            fit = self.d * np.log(mse.mean()) if self.strength == "raw" else np.log(mse).sum()
-            return fit + self.min_gain * G.sum(), G
-
-        order = topological_order(break_cycles(self.strength_, E))
-        best, G = evaluate(order)
-        self.refine_scores_ = [best]
-        improved = True
-        while improved and len(self.refine_scores_) <= max_moves:
-            improved = False
-            for a, b in np.argwhere(np.triu(S, 1)).tolist():
-                if order.index(a) > order.index(b):
-                    a, b = b, a
-                for move, target in ((b, a), (a, b)):  # b to just before a, or a to just after b
-                    new = [v for v in order if v != move]
-                    new.insert(new.index(target) + (move == a), move)
-                    value, G_new = evaluate(new)
-                    if value < best - 1e-9:
-                        order, best, G, improved = new, value, G_new, True
-                        self.refine_scores_.append(best)
-                        break
-        self.refined_ = G
-        return self
 
     def apply_penalty(self, P):
         """Use P[i, j] in the next epoch as the probability that Type Ia does not reinforce x_i's literals in TM_j
@@ -427,16 +344,6 @@ class TMNodeGraph:
             for i, c in self.cols[j].items():
                 p_bits[c] = P[i, j]
             tm.set_cycle_p(p_bits)
-
-
-def topological_order(E):
-    """An order of the nodes of the DAG E with every parent before its children."""
-    order, left = [], list(range(len(E)))
-    while left:
-        j = next(j for j in left if not E[left, j].any())
-        order.append(j)
-        left.remove(j)
-    return order
 
 
 def way_back(W):

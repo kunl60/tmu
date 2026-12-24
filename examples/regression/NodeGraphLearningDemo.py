@@ -101,9 +101,9 @@ def main(args):
         seed=args.seed,
         gradient_lr=args.gradient_lr,
         cycle_lr=args.cycle_lr,
+        cycle_decay=args.cycle_decay,
         shuffle_q=args.shuffle_q,
         bipolar=args.bipolar,
-        warmup=args.warmup,
     )
 
     _LOGGER.info(f"Running {TMNodeGraph} with feedback {args.feedback} for {args.epochs} epochs")
@@ -119,11 +119,6 @@ def main(args):
         _LOGGER.info(f"Epoch: {epoch + 1}, val error {tm.validation_error_.mean():.3f}, {score(E, B_true)}, "
                      f"on a cycle {int(cycle_edges(E).sum())}, Training Time: {benchmark.elapsed():.2f}s")
 
-    if args.refine:
-        _LOGGER.info(f"graph before refine: {score(tm.graph_, B_true)}")
-        tm.refine()
-        _LOGGER.info(f"refine: objective {tm.refine_scores_[0]:.3f} -> {tm.refine_scores_[-1]:.3f}, "
-                     f"{len(tm.refine_scores_) - 1} moves")
     graph = tm.graph_
     experiment_results["shd"].append(shd(graph, B_true))
     _LOGGER.info(f"final graph: {score(graph, B_true)}")
@@ -135,13 +130,13 @@ def main(args):
 
 def default_args(**kwargs):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--d", default=50, type=int, help="number of nodes")
+    parser.add_argument("--d", default=10, type=int, help="number of nodes")
     parser.add_argument("--edges_per_node", default=1.0, type=float,
                         help="density of the true graph: it gets edges_per_node * d edges, so this is the average "
                              "number of parents per node (at most (d - 1) / 2)")
     parser.add_argument("--n", default=1000, type=int, help="training samples (validation: n // 2)")
     parser.add_argument("--seed", default=42, type=int)
-    parser.add_argument("--sem", default="linear", choices=SEMS,
+    parser.add_argument("--sem", default="mlp", choices=SEMS,
                         help="how x_j depends on its parents: linear, or nonlinear as in NOTEARS-MLP (gp-add, mim, mlp, gp)")
     parser.add_argument("--standardize", action="store_true", help="scale every variable to variance 1")
     parser.add_argument("--num_clauses", default=100, type=int)
@@ -161,17 +156,16 @@ def default_args(**kwargs):
                              "--no-bipolar for positive clauses only")
     parser.add_argument("--cycle_lr", default=0.2, type=float,
                         help="largest step on the cycle penalty per epoch, --feedback cycle and cycle_shuffle")
+    parser.add_argument("--cycle_decay", action="store_true",
+                        help="lower the cycle penalty again on edges that can no longer close a cycle: finds more true "
+                             "edges in dense graphs, but adds false ones in sparse graphs")
     parser.add_argument("--shuffle_q", default=0.03, type=float,
                         help="largest share of the other variables shuffled at the same time, --feedback shuffle "
                              "and cycle_shuffle")
     parser.add_argument("--gradient_lr", default=1.0, type=float,
                         help="step on the penalty per epoch")
-    parser.add_argument("--warmup", default=10, type=int,
-                        help="edges present after this many epochs are also candidates for --refine")
-    parser.add_argument("--refine", action="store_true",
-                        help="after training, search over variable orders with refitted TMs (slow for many nodes)")
     parser.add_argument("--min_gain", default=0.05, type=float)
-    parser.add_argument("--strength", default="raw", choices=["ratio", "raw"])
+    parser.add_argument("--strength", default="ratio", choices=["ratio", "raw"])
     args = parser.parse_args()
     for key, value in kwargs.items():
         if key in args.__dict__:
