@@ -74,6 +74,129 @@ void cb_type_ii_feedback(
     unsigned int *Xi
 );
 
+void cb_type_i_feedback_cycle(
+    unsigned int *ta_state,
+    unsigned int *feedback_to_ta,
+    unsigned int *output_one_patches,
+    int number_of_clauses,
+    int number_of_literals,
+    int number_of_state_bits,
+    int number_of_patches,
+    float update_p,
+    float s,
+    unsigned int boost_true_positive_feedback,
+    unsigned int reuse_random_feedback,
+    unsigned int max_included_literals,
+    unsigned int *clause_active,
+    unsigned int *literal_active,
+    unsigned int *Xi,
+    float *cycle_p
+);
+
+void cb_type_ii_feedback_cycle(
+    unsigned int *ta_state,
+    unsigned int *output_one_patches,
+    int number_of_clauses,
+    int number_of_literals,
+    int number_of_state_bits,
+    int number_of_patches,
+    float update_p,
+    unsigned int *clause_active,
+    unsigned int *literal_active,
+    unsigned int *Xi,
+    float *cycle_p
+);
+
+void cb_type_i_feedback_group(
+    unsigned int *ta_state,
+    unsigned int *feedback_to_ta,
+    unsigned int *output_one_patches,
+    int number_of_clauses,
+    int number_of_literals,
+    int number_of_state_bits,
+    int number_of_patches,
+    float update_p,
+    float s,
+    unsigned int boost_true_positive_feedback,
+    unsigned int reuse_random_feedback,
+    unsigned int max_included_literals,
+    unsigned int *clause_active,
+    unsigned int *literal_active,
+    unsigned int *Xi,
+    unsigned int *variable_masks,
+    int number_of_variables,
+    float *group_p
+);
+
+void cb_type_ii_feedback_group(
+    unsigned int *ta_state,
+    unsigned int *output_one_patches,
+    int number_of_clauses,
+    int number_of_literals,
+    int number_of_state_bits,
+    int number_of_patches,
+    float update_p,
+    unsigned int *clause_active,
+    unsigned int *literal_active,
+    unsigned int *Xi,
+    unsigned int *variable_masks,
+    int number_of_variables,
+    float *group_p
+);
+
+void cb_drop_update(
+    unsigned int *ta_state,
+    int number_of_clauses,
+    int number_of_literals,
+    int number_of_state_bits,
+    unsigned int *literal_active,
+    unsigned int *Xi,
+    unsigned int *clause_active,
+    int *clause_weights,
+    int *variable_of_literal,
+    int number_of_variables,
+    unsigned int *variable_dropped,
+    double target,
+    int vote_min,
+    int vote_max,
+    double mse,
+    double lr,
+    double cost,
+    double p_max,
+    double *drop_p,
+    double *gain_sum,
+    double *gain_count,
+    double *base_sq_error
+);
+
+void cb_shuffle_update(
+    unsigned int *ta_state,
+    int number_of_clauses,
+    int number_of_literals,
+    int number_of_state_bits,
+    unsigned int *literal_active,
+    unsigned int *X,
+    int row_chunks,
+    int e,
+    unsigned int *clause_active,
+    int *clause_weights,
+    int *variable_of_literal,
+    int number_of_variables,
+    unsigned int *in_group,
+    int *donor,
+    double target,
+    int vote_min,
+    int vote_max,
+    double mse,
+    double lr,
+    double cost,
+    double p_max,
+    double *drop_p,
+    double *gain_sum,
+    double *gain_count,
+    double *base_sq_error
+);
+
 void cb_type_iii_feedback(
     unsigned int *ta_state,
     unsigned int *ind_state,

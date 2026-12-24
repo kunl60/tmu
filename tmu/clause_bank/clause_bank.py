@@ -37,6 +37,12 @@ class ClauseBank(BaseClauseBank):
     ptr_output_one_patches = None  # _cffi_backend._CDataBase
     ptr_literal_clause_count = None  # _cffi_backend._CDataBase
     ptr_actions = None  # _cffi_backend._CDataBase
+    cycle_p = None  # np.ndarray (number_of_literals,) float32, or None
+    ptr_cycle_p = None  # _cffi_backend._CDataBase
+    group_masks = None  # np.ndarray (number_of_variables, number_of_ta_chunks) uint32, or None
+    group_p = None  # np.ndarray (number_of_literals,) float32
+    ptr_group_masks = None  # _cffi_backend._CDataBase
+    ptr_group_p = None  # _cffi_backend._CDataBase
 
     def __init__(
             self,
@@ -234,6 +240,44 @@ class ClauseBank(BaseClauseBank):
 
         return self.clause_output_patchwise
 
+    def set_cycle_p(self, cycle_p):
+        """Cycle pressure per literal (structure learning): with probability cycle_p[l], Type Ia does not
+        reinforce literal l (its state stays, only Type Ib takes it out) and Type II on l is skipped. None turns it
+        off."""
+        if cycle_p is None:
+            self.cycle_p = None
+            self.ptr_cycle_p = None
+            return
+        cycle_p = np.ascontiguousarray(cycle_p, dtype=np.float32)
+        assert cycle_p.shape == (self.number_of_literals,), f"cycle_p needs {self.number_of_literals} entries"
+        self.cycle_p = cycle_p  # keep the array alive for the pointer
+        self.ptr_cycle_p = ffi.cast("float *", self.cycle_p.ctypes.data)
+
+    def set_group_penalty(self, variable_of_literal, group_p):
+        """Group penalty (variable selection): variable_of_literal gives, for each literal, the variable it belongs to,
+        and group_p the penalty of each variable. When a clause gets Type Ia, a literal that would be reinforced but
+        whose variable the clause does not use yet gets Type Ib instead with probability group_p[variable], and Type II
+        skips its include increment with that probability. Literals of variables the clause already uses are not
+        touched. None turns it off. Not combined with set_cycle_p: the group penalty takes precedence."""
+        if variable_of_literal is None:
+            self.group_masks = self.group_p = self.ptr_group_masks = self.ptr_group_p = None
+            return
+        variable_of_literal = np.asarray(variable_of_literal, dtype=np.int64)
+        assert variable_of_literal.shape == (self.number_of_literals,), \
+            f"variable_of_literal needs {self.number_of_literals} entries"
+        group_p = np.asarray(group_p, dtype=np.float32)
+        number_of_variables = int(variable_of_literal.max()) + 1
+        assert group_p.shape == (number_of_variables,), f"group_p needs one entry per variable ({number_of_variables})"
+
+        masks = np.zeros((number_of_variables, self.number_of_ta_chunks), dtype=np.uint32)
+        for l, v in enumerate(variable_of_literal):
+            masks[v, l // 32] |= np.uint32(1 << (l % 32))
+
+        self.group_masks = np.ascontiguousarray(masks)  # keep the arrays alive for the pointers
+        self.group_p = np.ascontiguousarray(group_p[variable_of_literal])
+        self.ptr_group_masks = ffi.cast("unsigned int *", self.group_masks.ctypes.data)
+        self.ptr_group_p = ffi.cast("float *", self.group_p.ctypes.data)
+
     def type_i_feedback(
         self,
         update_p,
@@ -245,7 +289,7 @@ class ClauseBank(BaseClauseBank):
         ptr_xi = ffi.cast("unsigned int *", encoded_X[e, :].ctypes.data)
         ptr_clause_active = ffi.cast("unsigned int *", clause_active.ctypes.data)
         ptr_literal_active = ffi.cast("unsigned int *", literal_active.ctypes.data)
-        lib.cb_type_i_feedback(
+        args = (
             self.ptr_ta_state,
             self.ptr_feedback_to_ta,
             self.ptr_output_one_patches,
@@ -262,6 +306,12 @@ class ClauseBank(BaseClauseBank):
             ptr_literal_active,
             ptr_xi
         )
+        if self.group_masks is not None:
+            lib.cb_type_i_feedback_group(*args, self.ptr_group_masks, self.group_masks.shape[0], self.ptr_group_p)
+        elif self.cycle_p is None:
+            lib.cb_type_i_feedback(*args)
+        else:
+            lib.cb_type_i_feedback_cycle(*args, self.ptr_cycle_p)
 
         self.incremental_clause_evaluation_initialized = False
 
@@ -307,7 +357,7 @@ class ClauseBank(BaseClauseBank):
         ptr_clause_active = ffi.cast("unsigned int *", clause_active.ctypes.data)
         ptr_literal_active = ffi.cast("unsigned int *", literal_active.ctypes.data)
 
-        lib.cb_type_ii_feedback(
+        args = (
             self.ptr_ta_state,
             self.ptr_output_one_patches,
             self.number_of_clauses,
@@ -319,6 +369,12 @@ class ClauseBank(BaseClauseBank):
             ptr_literal_active,
             ptr_xi
         )
+        if self.group_masks is not None:
+            lib.cb_type_ii_feedback_group(*args, self.ptr_group_masks, self.group_masks.shape[0], self.ptr_group_p)
+        elif self.cycle_p is None:
+            lib.cb_type_ii_feedback(*args)
+        else:
+            lib.cb_type_ii_feedback_cycle(*args, self.ptr_cycle_p)
 
         self.incremental_clause_evaluation_initialized = False
 

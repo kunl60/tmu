@@ -355,6 +355,607 @@ void cb_type_i_feedback(
 	}
 }
 
+/* Cycle pressure, for structure learning with one TM per variable (as YTM-1 guided/cycle.c).
+ * push[k]: bit l set with probability cycle_p[k*32 + l], drawn fresh for every clause. */
+static void cb_draw_push_mask(unsigned int *push, float *cycle_p, int number_of_literals, unsigned int number_of_ta_chunks)
+{
+	for (unsigned int k = 0; k < number_of_ta_chunks; ++k) {
+		unsigned int mask = 0;
+		for (int b = 0; b < 32; ++b) {
+			int l = k*32 + b;
+			if (l >= number_of_literals) {
+				break;
+			}
+			float p = cycle_p[l];
+			if (p > 0.0f && ((float)fast_rand())/((float)FAST_RAND_MAX) < p) {
+				mask |= (1u << b);
+			}
+		}
+		push[k] = mask;
+	}
+}
+
+/* Type I feedback with cycle pressure: when a clause gets Type Ia, each literal l that is 1 (and so would be
+ * reinforced) is left where it is instead with probability cycle_p[l]: no increment, and no decrement either. Only
+ * Type Ib, when the clause does not fire, takes a pushed literal out.
+ * Everything else is as cb_type_i_feedback; with cycle_p all zero it is cb_type_i_feedback. */
+void cb_type_i_feedback_cycle(
+        unsigned int *ta_state,
+        unsigned int *feedback_to_ta,
+        unsigned int *output_one_patches,
+        int number_of_clauses,
+        int number_of_literals,
+        int number_of_state_bits,
+        int number_of_patches,
+        float update_p,
+        float s,
+        unsigned int boost_true_positive_feedback,
+        unsigned int reuse_random_feedback,
+        unsigned int max_included_literals,
+        unsigned int *clause_active,
+        unsigned int *literal_active,
+        unsigned int *Xi,
+        float *cycle_p
+)
+{
+	unsigned int filter;
+	if (((number_of_literals) % 32) != 0) {
+		filter  = (~(0xffffffff << ((number_of_literals) % 32)));
+	} else {
+		filter = 0xffffffff;
+	}
+	unsigned int number_of_ta_chunks = (number_of_literals-1)/32 + 1;
+	unsigned int push[number_of_ta_chunks];
+
+	if (reuse_random_feedback && s > 1.0) {
+		cb_initialize_random_streams(feedback_to_ta, number_of_literals, number_of_ta_chunks, s);
+	}
+
+	for (int j = 0; j < number_of_clauses; ++j) {
+		if ((((float)fast_rand())/((float)FAST_RAND_MAX) > update_p) || (!clause_active[j])) {
+			continue;
+		}
+
+		unsigned int clause_pos = j*number_of_ta_chunks*number_of_state_bits;
+
+		unsigned int clause_output;
+		unsigned int clause_patch;
+
+		cb_calculate_clause_output_feedback(&ta_state[clause_pos], output_one_patches, &clause_output, &clause_patch, number_of_ta_chunks, number_of_state_bits, filter, number_of_patches, literal_active, Xi);
+
+		if (!reuse_random_feedback && s > 1.0) {
+			cb_initialize_random_streams(feedback_to_ta, number_of_literals, number_of_ta_chunks, s);
+		}
+
+		if (clause_output && cb_number_of_include_actions(ta_state, j, number_of_literals, number_of_state_bits) <= max_included_literals) {
+			// Type Ia Feedback, with pushed literals that are 1 left where they are
+			cb_draw_push_mask(push, cycle_p, number_of_literals, number_of_ta_chunks);
+			for (int k = 0; k < number_of_ta_chunks; ++k) {
+				unsigned int ta_pos = k*number_of_state_bits;
+				unsigned int x = Xi[clause_patch*number_of_ta_chunks + k];
+
+				if (boost_true_positive_feedback == 1) {
+					cb_inc(&ta_state[clause_pos + ta_pos], literal_active[k] & x & (~push[k]), number_of_state_bits);
+				} else {
+					cb_inc(&ta_state[clause_pos + ta_pos], literal_active[k] & x & (~push[k]) & (~feedback_to_ta[k]), number_of_state_bits);
+				}
+
+				if (s > 1.0) {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k] & (~x) & feedback_to_ta[k], number_of_state_bits);
+				} else {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k] & (~x), number_of_state_bits);
+				}
+			}
+		} else {
+			// Type Ib Feedback
+			for (int k = 0; k < number_of_ta_chunks; ++k) {
+				unsigned int ta_pos = k*number_of_state_bits;
+
+				if (s > 1.0) {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k] & feedback_to_ta[k], number_of_state_bits);
+				} else {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k], number_of_state_bits);
+				}
+			}
+		}
+	}
+}
+
+/* Type II feedback with cycle pressure: the include increment of literal l is skipped with probability
+ * cycle_p[l], so Type II cannot pull a pushed variable back in. With cycle_p all zero it is cb_type_ii_feedback. */
+void cb_type_ii_feedback_cycle(
+        unsigned int *ta_state,
+        unsigned int *output_one_patches,
+        int number_of_clauses,
+        int number_of_literals,
+        int number_of_state_bits,
+        int number_of_patches,
+        float update_p,
+        unsigned int *clause_active,
+        unsigned int *literal_active,
+        unsigned int *Xi,
+        float *cycle_p
+)
+{
+	unsigned int filter;
+	if (((number_of_literals) % 32) != 0) {
+		filter  = (~(0xffffffff << ((number_of_literals) % 32)));
+	} else {
+		filter = 0xffffffff;
+	}
+	unsigned int number_of_ta_chunks = (number_of_literals-1)/32 + 1;
+	unsigned int push[number_of_ta_chunks];
+
+	for (int j = 0; j < number_of_clauses; j++) {
+		if ((((float)fast_rand())/((float)FAST_RAND_MAX) > update_p) || (!clause_active[j])) {
+			continue;
+		}
+
+		unsigned int clause_pos = j*number_of_ta_chunks*number_of_state_bits;
+
+		unsigned int clause_output;
+		unsigned int clause_patch;
+		cb_calculate_clause_output_feedback(&ta_state[clause_pos], output_one_patches, &clause_output, &clause_patch, number_of_ta_chunks, number_of_state_bits, filter, number_of_patches, literal_active, Xi);
+
+		if (clause_output) {
+			cb_draw_push_mask(push, cycle_p, number_of_literals, number_of_ta_chunks);
+			for (int k = 0; k < number_of_ta_chunks; ++k) {
+				unsigned int ta_pos = k*number_of_state_bits;
+				cb_inc(&ta_state[clause_pos + ta_pos], literal_active[k] & (~Xi[clause_patch*number_of_ta_chunks + k]) & (~push[k]), number_of_state_bits);
+			}
+		}
+	}
+}
+
+/* Group penalty (variable selection inside the clause feedback).
+ *
+ * variable_masks: (number_of_variables, number_of_ta_chunks), the literals of each variable as a bit mask
+ * group_p:        (number_of_literals), the penalty of each literal's variable
+ *
+ * push[k]: bit l set with probability group_p[l] / max(1, n), n the number of literals of l's variable that this
+ * clause includes. A variable keeps paying group_p for as long as the clause uses it, as group lasso keeps pressing on
+ * a group while it is non-zero, but the cost is shared by its included literals: entering a clause costs a variable
+ * the full penalty, using more of its literals spreads it. */
+static void cb_draw_group_push_mask(
+        unsigned int *push,
+        unsigned int *clause_ta_state,
+        unsigned int *variable_masks,
+        int number_of_variables,
+        float *group_p,
+        int number_of_literals,
+        unsigned int number_of_ta_chunks,
+        int number_of_state_bits
+)
+{
+	for (unsigned int k = 0; k < number_of_ta_chunks; ++k) {
+		push[k] = 0;
+	}
+
+	for (int v = 0; v < number_of_variables; ++v) {
+		unsigned int *mask = &variable_masks[v*number_of_ta_chunks];
+		int included = 0;
+		for (unsigned int k = 0; k < number_of_ta_chunks; ++k) {
+			included += __builtin_popcount(mask[k] & clause_ta_state[k*number_of_state_bits + number_of_state_bits - 1]);
+		}
+		float share = included > 1 ? 1.0f / included : 1.0f;
+
+		for (unsigned int k = 0; k < number_of_ta_chunks; ++k) {
+			unsigned int candidates = mask[k];
+			while (candidates) {
+				int b = __builtin_ctz(candidates);
+				candidates &= candidates - 1;
+				int l = k*32 + b;
+				if (l >= number_of_literals) {
+					break;
+				}
+				float p = group_p[l] * share;
+				if (p > 0.0f && ((float)fast_rand())/((float)FAST_RAND_MAX) < p) {
+					push[k] |= (1u << b);
+				}
+			}
+		}
+	}
+}
+
+/* Type I feedback with a group penalty: when a clause gets Type Ia, a literal that is 1 (and so would be reinforced)
+ * whose variable the clause does not use yet gets Type Ib instead with probability group_p[l]. Everything else is as
+ * cb_type_i_feedback; with group_p all zero it is cb_type_i_feedback. */
+void cb_type_i_feedback_group(
+        unsigned int *ta_state,
+        unsigned int *feedback_to_ta,
+        unsigned int *output_one_patches,
+        int number_of_clauses,
+        int number_of_literals,
+        int number_of_state_bits,
+        int number_of_patches,
+        float update_p,
+        float s,
+        unsigned int boost_true_positive_feedback,
+        unsigned int reuse_random_feedback,
+        unsigned int max_included_literals,
+        unsigned int *clause_active,
+        unsigned int *literal_active,
+        unsigned int *Xi,
+        unsigned int *variable_masks,
+        int number_of_variables,
+        float *group_p
+)
+{
+	unsigned int filter;
+	if (((number_of_literals) % 32) != 0) {
+		filter  = (~(0xffffffff << ((number_of_literals) % 32)));
+	} else {
+		filter = 0xffffffff;
+	}
+	unsigned int number_of_ta_chunks = (number_of_literals-1)/32 + 1;
+	unsigned int push[number_of_ta_chunks];
+
+	if (reuse_random_feedback && s > 1.0) {
+		cb_initialize_random_streams(feedback_to_ta, number_of_literals, number_of_ta_chunks, s);
+	}
+
+	for (int j = 0; j < number_of_clauses; ++j) {
+		if ((((float)fast_rand())/((float)FAST_RAND_MAX) > update_p) || (!clause_active[j])) {
+			continue;
+		}
+
+		unsigned int clause_pos = j*number_of_ta_chunks*number_of_state_bits;
+
+		unsigned int clause_output;
+		unsigned int clause_patch;
+
+		cb_calculate_clause_output_feedback(&ta_state[clause_pos], output_one_patches, &clause_output, &clause_patch, number_of_ta_chunks, number_of_state_bits, filter, number_of_patches, literal_active, Xi);
+
+		if (!reuse_random_feedback && s > 1.0) {
+			cb_initialize_random_streams(feedback_to_ta, number_of_literals, number_of_ta_chunks, s);
+		}
+
+		if (clause_output && cb_number_of_include_actions(ta_state, j, number_of_literals, number_of_state_bits) <= max_included_literals) {
+			// Type Ia Feedback, with literals of variables new to the clause turned into Type Ib
+			cb_draw_group_push_mask(push, &ta_state[clause_pos], variable_masks, number_of_variables, group_p, number_of_literals, number_of_ta_chunks, number_of_state_bits);
+			for (int k = 0; k < number_of_ta_chunks; ++k) {
+				unsigned int ta_pos = k*number_of_state_bits;
+				unsigned int x = Xi[clause_patch*number_of_ta_chunks + k];
+
+				if (boost_true_positive_feedback == 1) {
+					cb_inc(&ta_state[clause_pos + ta_pos], literal_active[k] & x & (~push[k]), number_of_state_bits);
+				} else {
+					cb_inc(&ta_state[clause_pos + ta_pos], literal_active[k] & x & (~push[k]) & (~feedback_to_ta[k]), number_of_state_bits);
+				}
+
+				if (s > 1.0) {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k] & ((~x) | push[k]) & feedback_to_ta[k], number_of_state_bits);
+				} else {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k] & ((~x) | push[k]), number_of_state_bits);
+				}
+			}
+		} else {
+			// Type Ib Feedback
+			for (int k = 0; k < number_of_ta_chunks; ++k) {
+				unsigned int ta_pos = k*number_of_state_bits;
+
+				if (s > 1.0) {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k] & feedback_to_ta[k], number_of_state_bits);
+				} else {
+					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k], number_of_state_bits);
+				}
+			}
+		}
+	}
+}
+
+/* Type II feedback with a group penalty: the include increment of a literal whose variable the clause does not use
+ * yet is skipped with probability group_p[l]. With group_p all zero it is cb_type_ii_feedback. */
+void cb_type_ii_feedback_group(
+        unsigned int *ta_state,
+        unsigned int *output_one_patches,
+        int number_of_clauses,
+        int number_of_literals,
+        int number_of_state_bits,
+        int number_of_patches,
+        float update_p,
+        unsigned int *clause_active,
+        unsigned int *literal_active,
+        unsigned int *Xi,
+        unsigned int *variable_masks,
+        int number_of_variables,
+        float *group_p
+)
+{
+	unsigned int filter;
+	if (((number_of_literals) % 32) != 0) {
+		filter  = (~(0xffffffff << ((number_of_literals) % 32)));
+	} else {
+		filter = 0xffffffff;
+	}
+	unsigned int number_of_ta_chunks = (number_of_literals-1)/32 + 1;
+	unsigned int push[number_of_ta_chunks];
+
+	for (int j = 0; j < number_of_clauses; j++) {
+		if ((((float)fast_rand())/((float)FAST_RAND_MAX) > update_p) || (!clause_active[j])) {
+			continue;
+		}
+
+		unsigned int clause_pos = j*number_of_ta_chunks*number_of_state_bits;
+
+		unsigned int clause_output;
+		unsigned int clause_patch;
+		cb_calculate_clause_output_feedback(&ta_state[clause_pos], output_one_patches, &clause_output, &clause_patch, number_of_ta_chunks, number_of_state_bits, filter, number_of_patches, literal_active, Xi);
+
+		if (clause_output) {
+			cb_draw_group_push_mask(push, &ta_state[clause_pos], variable_masks, number_of_variables, group_p, number_of_literals, number_of_ta_chunks, number_of_state_bits);
+			for (int k = 0; k < number_of_ta_chunks; ++k) {
+				unsigned int ta_pos = k*number_of_state_bits;
+				cb_inc(&ta_state[clause_pos + ta_pos], literal_active[k] & (~Xi[clause_patch*number_of_ta_chunks + k]) & (~push[k]), number_of_state_bits);
+			}
+		}
+	}
+}
+
+/* Online drop probabilities, for structure learning with one TM per variable: on every training sample, how much
+ * the error would rise if each variable's literals were left out of every clause, with the clauses and weights as
+ * they are, and one step on that variable's drop probability. Called once per training sample, with the same
+ * literal_active, clause_active and Xi as the TM's own update; it reads the clauses and weights and changes only
+ * drop_p, gain_sum, gain_count and base_sq_error.
+ *
+ * clause_weights:      (clauses) the TM's weights, signed with bipolar clauses
+ * variable_of_literal: (literals) the variable of each literal, -1 for none
+ * variable_dropped:    NULL, or (variables) 0/1: the variables masked out on this sample. Their literals count as
+ *                      excluded, so every other variable is tested with them missing too (all of one TM's
+ *                      probabilities move together), and they are not tested themselves
+ * target:              the sample's target in votes, as the TM's encoded Y; the vote is clipped to [vote_min, vote_max]
+ * mse:                 running squared error of the TM in votes, to make the error rise relative
+ * lr, cost, p_max:     drop_p[v] += lr * (cost - g_v), clipped to [0, p_max]
+ * gain_sum/count:      g_v and 1 added for every variable tested on this sample
+ * base_sq_error:       out: the squared error of this sample with only the masked variables missing
+ *
+ * A clause fires for the base vote when its included literals that are false belong only to masked variables, and
+ * it fires only once v is dropped when they belong to v and masked variables, with at least one of v. Leaving v out
+ * then moves the vote by delta_v, the sum of those clauses' signed weights, and
+ *     g_v = ((target - clip(base + delta_v))^2 - (target - clip(base))^2) / mse
+ * is the relative error rise, a one-sample estimate of log MSE without v - log MSE with it. g_v > 0: v's literals
+ * block clauses that would vote wrongly, so v is needed and its drop probability goes down; g_v <= cost: it goes up.
+ * With positive clauses only, delta_v >= 0 always, so g_v is biased towards "needed": use bipolar clauses.
+ * A variable with no literal included in any active clause is not tested (g_v would always be 0), so a variable the
+ * forget pressure has just removed is not locked out for good by cost alone. */
+void cb_drop_update(
+        unsigned int *ta_state,
+        int number_of_clauses,
+        int number_of_literals,
+        int number_of_state_bits,
+        unsigned int *literal_active,
+        unsigned int *Xi,
+        unsigned int *clause_active,
+        int *clause_weights,
+        int *variable_of_literal,
+        int number_of_variables,
+        unsigned int *variable_dropped,
+        double target,
+        int vote_min,
+        int vote_max,
+        double mse,
+        double lr,
+        double cost,
+        double p_max,
+        double *drop_p,
+        double *gain_sum,
+        double *gain_count,
+        double *base_sq_error
+)
+{
+	unsigned int filter;
+	if (((number_of_literals) % 32) != 0) {
+		filter  = (~(0xffffffff << ((number_of_literals) % 32)));
+	} else {
+		filter = 0xffffffff;
+	}
+	unsigned int number_of_ta_chunks = (number_of_literals-1)/32 + 1;
+
+	int *used = (int *)calloc(number_of_variables, sizeof(int));
+	double *delta = (double *)calloc(number_of_variables, sizeof(double));
+	double base = 0.0;
+
+	for (int j = 0; j < number_of_clauses; ++j) {
+		if (!clause_active[j]) {
+			continue;
+		}
+		unsigned int *ta = &ta_state[j*number_of_ta_chunks*number_of_state_bits];
+		int v = -1; // -1 fires for the base vote, v >= 0 only once v is dropped, -2 not at all
+		for (unsigned int k = 0; k < number_of_ta_chunks; ++k) {
+			unsigned int included = ta[k*number_of_state_bits + number_of_state_bits-1] & literal_active[k];
+			if (k == number_of_ta_chunks - 1) {
+				included &= filter;
+			}
+			unsigned int inc = included;
+			while (inc) {
+				int u = variable_of_literal[k*32 + __builtin_ctz(inc)];
+				inc &= inc - 1;
+				if (u >= 0) {
+					used[u] = 1;
+				}
+			}
+			if (v == -2) {
+				continue; // still scan for used variables
+			}
+			unsigned int false_literals = included & ~Xi[k];
+			while (false_literals) {
+				int u = variable_of_literal[k*32 + __builtin_ctz(false_literals)];
+				false_literals &= false_literals - 1;
+				if (u >= 0 && variable_dropped != NULL && variable_dropped[u]) {
+					continue; // u is masked out on this sample
+				}
+				if (u < 0 || (v >= 0 && u != v)) {
+					v = -2; // false literals on more than one variable
+					break;
+				}
+				v = u;
+			}
+		}
+		if (v == -1) {
+			base += clause_weights[j];
+		} else if (v >= 0) {
+			delta[v] += clause_weights[j];
+		}
+	}
+
+	double pred = base < vote_min ? vote_min : (base > vote_max ? vote_max : base);
+	double e = target - pred;
+	*base_sq_error = e*e;
+	double norm = mse > 1e-12 ? mse : 1e-12;
+
+	for (int v = 0; v < number_of_variables; ++v) {
+		if (!used[v] || (variable_dropped != NULL && variable_dropped[v])) {
+			continue;
+		}
+		double pred_v = base + delta[v];
+		pred_v = pred_v < vote_min ? vote_min : (pred_v > vote_max ? vote_max : pred_v);
+		double e_v = target - pred_v;
+		double g = (e_v*e_v - e*e) / norm;
+		gain_sum[v] += g;
+		gain_count[v] += 1.0;
+		if (lr > 0.0) {
+			double p = drop_p[v] + lr * (cost - g);
+			drop_p[v] = p < 0.0 ? 0.0 : (p > p_max ? p_max : p);
+		}
+	}
+
+	free(used);
+	free(delta);
+}
+
+/* As cb_drop_update, but a variable is tested by shuffling its value instead of leaving its literals out: x_v is
+ * replaced by its value in another training row (all its literals from the same row, so the bits stay consistent).
+ * A random group S of variables is shuffled first, and every variable v outside S that the clauses use gets
+ *     g_v = (loss with S and v shuffled - loss with S shuffled) / mse
+ * so only v's own share of the rise counts. Unlike leaving literals out, shuffling can also stop a firing clause.
+ *
+ * X, row_chunks, e:    the encoded training data, unsigned ints per row, and the row of this sample
+ * in_group:            (variables) 0/1, the group S; its variables are not tested on this sample
+ * donor:               (variables) the row that each variable's shuffled value comes from
+ * base_sq_error:       out: the squared error of this sample with nothing shuffled
+ * The other arguments are those of cb_drop_update. */
+void cb_shuffle_update(
+        unsigned int *ta_state,
+        int number_of_clauses,
+        int number_of_literals,
+        int number_of_state_bits,
+        unsigned int *literal_active,
+        unsigned int *X,
+        int row_chunks,
+        int e,
+        unsigned int *clause_active,
+        int *clause_weights,
+        int *variable_of_literal,
+        int number_of_variables,
+        unsigned int *in_group,
+        int *donor,
+        double target,
+        int vote_min,
+        int vote_max,
+        double mse,
+        double lr,
+        double cost,
+        double p_max,
+        double *drop_p,
+        double *gain_sum,
+        double *gain_count,
+        double *base_sq_error
+)
+{
+	unsigned int number_of_ta_chunks = (number_of_literals-1)/32 + 1;
+	unsigned int filter = (number_of_literals % 32) != 0 ? ~(0xffffffff << (number_of_literals % 32)) : 0xffffffff;
+	unsigned int *Xi = &X[(size_t)e*row_chunks];
+
+	int *used = (int *)calloc(number_of_variables, sizeof(int));
+	double *delta = (double *)calloc(number_of_variables, sizeof(double));
+	// per clause: has v a false literal with its own value, and with its shuffled value
+	int *own_false = (int *)calloc(number_of_variables, sizeof(int));
+	int *shuffled_false = (int *)calloc(number_of_variables, sizeof(int));
+	int *in_clause = (int *)calloc(number_of_variables, sizeof(int));
+	int *members = (int *)malloc(number_of_variables*sizeof(int));
+	double plain = 0.0; // vote with nothing shuffled
+	double base = 0.0; // vote with S shuffled
+
+	for (int j = 0; j < number_of_clauses; ++j) {
+		if (!clause_active[j]) {
+			continue;
+		}
+		unsigned int *ta = &ta_state[(size_t)j*number_of_ta_chunks*number_of_state_bits];
+		int n = 0;
+		int fixed_false = 0; // false literals of no variable: never shuffled
+		for (unsigned int k = 0; k < number_of_ta_chunks; ++k) {
+			unsigned int inc = ta[k*number_of_state_bits + number_of_state_bits-1] & literal_active[k];
+			if (k == number_of_ta_chunks - 1) {
+				inc &= filter;
+			}
+			while (inc) {
+				int bit = __builtin_ctz(inc);
+				inc &= inc - 1;
+				int u = variable_of_literal[k*32 + bit];
+				int is_false = !((Xi[k] >> bit) & 1);
+				if (u < 0) {
+					fixed_false |= is_false;
+					continue;
+				}
+				if (!in_clause[u]) {
+					in_clause[u] = 1;
+					members[n++] = u;
+				}
+				own_false[u] |= is_false;
+				shuffled_false[u] |= !((X[(size_t)donor[u]*row_chunks + k] >> bit) & 1);
+			}
+		}
+
+		int plain_blocks = fixed_false; // variables that stop the clause
+		int blocks = fixed_false; // the same with S shuffled
+		for (int m = 0; m < n; ++m) {
+			int u = members[m];
+			plain_blocks += own_false[u];
+			blocks += in_group[u] ? shuffled_false[u] : own_false[u];
+		}
+		plain += plain_blocks == 0 ? clause_weights[j] : 0;
+		base += blocks == 0 ? clause_weights[j] : 0;
+
+		for (int m = 0; m < n; ++m) {
+			int u = members[m];
+			if (!in_group[u]) {
+				int fires = (blocks - own_false[u] + shuffled_false[u]) == 0;
+				delta[u] += (fires - (blocks == 0)) * (double)clause_weights[j];
+			}
+			used[u] = 1;
+			in_clause[u] = own_false[u] = shuffled_false[u] = 0;
+		}
+	}
+
+	double pred = plain < vote_min ? vote_min : (plain > vote_max ? vote_max : plain);
+	*base_sq_error = (target - pred)*(target - pred);
+	pred = base < vote_min ? vote_min : (base > vote_max ? vote_max : base);
+	double loss_group = (target - pred)*(target - pred);
+	double norm = mse > 1e-12 ? mse : 1e-12;
+
+	for (int v = 0; v < number_of_variables; ++v) {
+		if (!used[v] || in_group[v]) {
+			continue;
+		}
+		double pred_v = base + delta[v];
+		pred_v = pred_v < vote_min ? vote_min : (pred_v > vote_max ? vote_max : pred_v);
+		double g = ((target - pred_v)*(target - pred_v) - loss_group) / norm;
+		gain_sum[v] += g;
+		gain_count[v] += 1.0;
+		if (lr > 0.0) {
+			double p = drop_p[v] + lr * (cost - g);
+			drop_p[v] = p < 0.0 ? 0.0 : (p > p_max ? p_max : p);
+		}
+	}
+
+	free(used);
+	free(delta);
+	free(own_false);
+	free(shuffled_false);
+	free(in_clause);
+	free(members);
+}
+
 /* Type I feedback that demotes clauses with partial or full overlap with the minimal literal set.
  *
  * Algorithm:
