@@ -55,9 +55,11 @@ def run(bank, encoded, **options):
 
 def possible_references(L, fires, reference):
     firing = [L[j] for j in np.flatnonzero(fires)]
-    lengths = sorted({len(c) for c in firing})
+    lengths = sorted({len(c) for c in firing if c})  # empty clauses never form the reference
+    if not lengths:
+        return [set()]
     if reference == "random_length_union":
-        return [set().union(*(c for c in firing if len(c) == n)) for n in lengths if n > 0] or [set()]
+        return [set().union(*(c for c in firing if len(c) == n)) for n in lengths]
     shortest = [c for c in firing if len(c) == lengths[0]]
     return [set().union(*shortest)] if reference == "shortest_union" else shortest
 
@@ -100,6 +102,19 @@ class MinimalFeedbackTests(unittest.TestCase):
                 if trial == 1:
                     seen.add(actual.tobytes())
         self.assertGreater(len(seen), 1)
+
+    def test_empty_clause_does_not_switch_the_rule_off(self):
+        rng = np.random.default_rng(6)
+        for reference in ("shortest_union", "shortest_single"):
+            bank, encoded, x, states = make_bank(rng, [0, 2] + [5] * (N_CLAUSES - 2))
+            L = [set(np.flatnonzero(s >= INCLUDE)) for s in states]
+            actual = run(bank, encoded, reference=reference, condition="excess")
+            np.testing.assert_array_equal(actual, expected(states, x, L[1], "excess", False))
+            self.assertGreater(sum(self.erased(states, actual, x)), 0)
+            # Only empty clauses fire: no reference, plain Type I
+            bank, encoded, x, states = make_bank(rng, [0] * N_CLAUSES)
+            actual = run(bank, encoded, reference=reference)
+            np.testing.assert_array_equal(actual, expected(states, x, set(), "overlap", False))
 
     def erased(self, before, after, x):
         """Firing, non-empty clauses whose true included literals went down."""

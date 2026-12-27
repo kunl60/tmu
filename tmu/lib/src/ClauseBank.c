@@ -448,7 +448,8 @@ void cb_type_i_feedback_minimal(
 				lit_count[j] = count;
 				has_type1a   = 1;
 				if (count > 0) count_present[count] = 1;
-				if (count < min_count) min_count = count;
+				/* Empty clauses always fire but have no literals, so they never set the shortest length. */
+				if (count > 0 && count < min_count) min_count = count;
 			}
 		}
 	}
@@ -472,7 +473,7 @@ void cb_type_i_feedback_minimal(
 			}
 		}
 	} else if (has_type1a && reference != MIN_REF_NONE) {
-		selected_count = min_count;
+		selected_count = (min_count == INT_MAX) ? 0 : min_count;
 	}
 
 	/* --- Build the reference literal set --- */
