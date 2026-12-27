@@ -17,6 +17,7 @@
 # SOFTWARE.
 import typing
 
+from tmu.clause_bank.clause_bank import MINIMAL_CONDITIONS, MINIMAL_REFERENCES
 from tmu.models.base import MultiClauseBankMixin, MultiWeightBankMixin, TMBaseModel
 from tmu.util.encoded_data_cache import DataEncoderCache
 from tmu.util.statistics import MetricRecorder
@@ -60,8 +61,33 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
             feedback_rate_excluded_literals=1,
             literal_insertion_state=-1,
             seed=None,
-            use_minimal_feedback=False
+            use_minimal_feedback=False,
+            minimal_reference="shortest_union",
+            minimal_condition="overlap",
+            minimal_excess_only=False,
+            minimal_shuffle=False,
+            minimal_random_erase_p=0.0
     ):
+        """
+        Minimal feedback (``use_minimal_feedback=True``) erases some of the clauses that fire
+        correctly instead of reinforcing them. R is a reference literal set built from the firing
+        clauses of the current sample; L is the literal set of the clause being updated.
+
+        :param minimal_reference: How R is built. "shortest_union": union of all shortest firing
+            clauses. "shortest_single": one shortest firing clause, ties broken at random.
+            "random_length_union": union of the firing clauses of one randomly picked length.
+            "none": no R; each firing clause is erased with probability minimal_random_erase_p.
+        :param minimal_condition: Which clauses are erased. "overlap": L shares a literal with R and
+            has literals outside R, so clauses disjoint from R are protected. "excess": L has
+            literals outside R, so disjoint clauses are erased too. "superset": L contains all of R
+            and more.
+        :param minimal_excess_only: Push only the literals in L but not in R towards exclude,
+            instead of giving Type Ib feedback to the whole clause.
+        :param minimal_shuffle: Control. Erase as many clauses as the rule would, but pick them at
+            random among the firing clauses.
+        :param minimal_random_erase_p: Erase probability for minimal_reference="none".
+        """
+
         super().__init__(
             number_of_clauses,
             T,
@@ -97,6 +123,24 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
         MultiClauseBankMixin.__init__(self, seed=seed)
         MultiWeightBankMixin.__init__(self, seed=seed)
         self.use_minimal_feedback = use_minimal_feedback
+
+        if minimal_reference not in MINIMAL_REFERENCES:
+            raise ValueError(f"minimal_reference must be one of {list(MINIMAL_REFERENCES)}")
+        if minimal_condition not in MINIMAL_CONDITIONS:
+            raise ValueError(f"minimal_condition must be one of {list(MINIMAL_CONDITIONS)}")
+        if not 0.0 <= minimal_random_erase_p <= 1.0:
+            raise ValueError("minimal_random_erase_p must be between 0 and 1")
+        if minimal_random_erase_p > 0 and minimal_reference != "none":
+            raise ValueError('minimal_random_erase_p requires minimal_reference="none"')
+        if minimal_excess_only and (minimal_reference == "none" or minimal_shuffle):
+            raise ValueError("minimal_excess_only needs a reference set and cannot be shuffled")
+        self.minimal_options = dict(
+            reference=minimal_reference,
+            condition=minimal_condition,
+            excess_only=minimal_excess_only,
+            shuffle=minimal_shuffle,
+            random_erase_p=minimal_random_erase_p
+        )
 
         # These data structures cache the encoded data for the training and test sets. It also makes a fast-check if
         # training data has changed, and only re-encodes if it has.
@@ -174,7 +218,8 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
                 clause_active=clause_active[target] * clause_a,
                 literal_active=literal_active,
                 encoded_X=encoded_X_train,
-                e=sample_idx
+                e=sample_idx,
+                **(self.minimal_options if self.use_minimal_feedback else {})
             )
 
         if self.type_ii_feedback:
@@ -597,6 +642,12 @@ class TMClassifier(TMBaseModel, MultiClauseBankMixin, MultiWeightBankMixin):
 
     def number_of_absorbed_include_actions(self, the_class, clause):
         return self.clause_banks[the_class].number_of_absorbed_include_actions(clause)
+
+    def minimal_erase_rate(self) -> float:
+        """Fraction of the non-empty firing clauses that minimal feedback erased so far. Use it as
+        minimal_random_erase_p to match the no-reference control to a given rule."""
+        seen, erased = np.sum([bank.minimal_feedback_counts for _, bank in self.clause_banks.items()], axis=0)
+        return float(erased) / float(seen) if seen else 0.0
 
     def save_clauses_txt(self, file_path: str = "clauses.txt"):
         with open(file_path, "w") as f:

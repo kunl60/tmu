@@ -25,6 +25,10 @@ from tmu.clause_bank.base_clause_bank import BaseClauseBank
 
 import numpy as np
 
+# Options of minimal feedback. Keep in sync with the enums in lib/src/ClauseBank.c.
+MINIMAL_REFERENCES = {"random_length_union": 0, "shortest_union": 1, "shortest_single": 2, "none": 3}
+MINIMAL_CONDITIONS = {"overlap": 0, "excess": 1, "superset": 2}
+
 
 class ClauseBank(BaseClauseBank):
     clause_bank: np.ndarray
@@ -67,6 +71,9 @@ class ClauseBank(BaseClauseBank):
 
 
         self.type_ia_feedback_counter = np.zeros(self.number_of_clauses, dtype=np.uint32, order="c")
+
+        # Minimal feedback: [non-empty firing clauses seen, of which erased]
+        self.minimal_feedback_counts = np.zeros(2, dtype=np.uint64, order="c")
 
         # Incremental Clause Evaluation
         self.literal_clause_map = np.empty(
@@ -111,6 +118,9 @@ class ClauseBank(BaseClauseBank):
         self.ptr_output_one_patches = ffi.cast("unsigned int *", self.output_one_patches.ctypes.data)  # output_one_patches
         self.ptr_literal_clause_count = ffi.cast("unsigned int *", self.literal_clause_count.ctypes.data)  # literal_clause_count
         self.tiafc_p = ffi.cast("unsigned int *", self.type_ia_feedback_counter.ctypes.data)  # literal_clause_count
+
+        self.ptr_minimal_feedback_counts = ffi.cast(
+            "unsigned long long *", self.minimal_feedback_counts.ctypes.data)
 
         # Clause Initialization
         self.ptr_ta_state = ffi.cast("unsigned int *", self.clause_bank.ctypes.data)
@@ -271,7 +281,12 @@ class ClauseBank(BaseClauseBank):
         clause_active,
         literal_active,
         encoded_X,
-        e
+        e,
+        reference="shortest_union",
+        condition="overlap",
+        excess_only=False,
+        shuffle=False,
+        random_erase_p=0.0
     ):
         ptr_xi = ffi.cast("unsigned int *", encoded_X[e, :].ctypes.data)
         ptr_clause_active = ffi.cast("unsigned int *", clause_active.ctypes.data)
@@ -291,7 +306,13 @@ class ClauseBank(BaseClauseBank):
             self.max_included_literals,
             ptr_clause_active,
             ptr_literal_active,
-            ptr_xi
+            ptr_xi,
+            MINIMAL_REFERENCES[reference],
+            MINIMAL_CONDITIONS[condition],
+            int(excess_only),
+            int(shuffle),
+            random_erase_p,
+            self.ptr_minimal_feedback_counts
         )
         self.incremental_clause_evaluation_initialized = False
 

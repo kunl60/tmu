@@ -355,16 +355,29 @@ void cb_type_i_feedback(
 	}
 }
 
-/* Type I feedback that demotes clauses with partial or full overlap with the minimal literal set.
+/* Keep in sync with MINIMAL_REFERENCES / MINIMAL_CONDITIONS in clause_bank.py. */
+enum { MIN_REF_RANDOM_LENGTH_UNION = 0, MIN_REF_SHORTEST_UNION = 1, MIN_REF_SHORTEST_SINGLE = 2, MIN_REF_NONE = 3 };
+enum { MIN_COND_OVERLAP = 0, MIN_COND_EXCESS = 1, MIN_COND_SUPERSET = 2 };
+
+/* Minimal co-activation feedback, with switches for ablating each design choice.
  *
- * Algorithm:
- *  1. Pre-pass: randomly select clauses, compute clause output, find Type Ia candidates.
- *  2. Among candidates, find min literal count -> build minimal_literal_set (union of their include bitmasks).
- *  3. Feedback pass:
- *       - Type Ib  if clause shares at least one literal with minimal_literal_set AND has extra literals
- *                  beyond the overlap (partial or full overlap + extras).
- *       - Type Ia  if clause has NO overlap with minimal_literal_set (completely different pattern)
- *                  OR if clause has overlap but no extras (clause is a subset of min_set).
+ * 1. Pre-pass: randomly select clauses (update_p), find those that fire (Type Ia candidates).
+ * 2. Build the reference literal set R from the candidates, according to `reference`:
+ *      MIN_REF_RANDOM_LENGTH_UNION  union of all candidates of one randomly picked length
+ *      MIN_REF_SHORTEST_UNION       union of all shortest candidates
+ *      MIN_REF_SHORTEST_SINGLE      one shortest candidate, ties broken at random
+ *      MIN_REF_NONE                 no reference set
+ * 3. Mark candidates for erasing. With O = L & R and E = L \ R, according to `condition`:
+ *      MIN_COND_OVERLAP   O and E non-empty (disjoint clauses are protected)
+ *      MIN_COND_EXCESS    E non-empty (disjoint clauses are NOT protected)
+ *      MIN_COND_SUPERSET  E non-empty and R is contained in L (strict subsumption)
+ *    With MIN_REF_NONE, each non-empty candidate is marked with probability random_erase_p.
+ *    With shuffle, the marks are moved to equally many random non-empty candidates.
+ * 4. Marked clauses get Type Ib on the whole clause or, if excess_only, only on the literals E.
+ *    All other candidates get Type Ia. Selected clauses that do not fire get standard Type Ib.
+ *
+ * If a shortest candidate is empty, R is empty and all candidates get Type Ia.
+ * counts[0] accumulates non-empty candidates, counts[1] those that were marked.
  */
 void cb_type_i_feedback_minimal(
         unsigned int *ta_state,
@@ -381,7 +394,13 @@ void cb_type_i_feedback_minimal(
         unsigned int max_included_literals,
         unsigned int *clause_active,
         unsigned int *literal_active,
-        unsigned int *Xi
+        unsigned int *Xi,
+        int reference,
+        int condition,
+        int excess_only,
+        int shuffle,
+        float random_erase_p,
+        unsigned long long *counts
 )
 {
 	unsigned int filter;
@@ -398,11 +417,14 @@ void cb_type_i_feedback_minimal(
 	unsigned int *clause_pat = (unsigned int *)calloc(number_of_clauses, sizeof(unsigned int));
 	unsigned int *is_type1a  = (unsigned int *)calloc(number_of_clauses, sizeof(unsigned int));
 	int          *lit_count  = (int          *)calloc(number_of_clauses, sizeof(int));
-	unsigned int *minimal_literal_set = (unsigned int *)calloc(number_of_ta_chunks, sizeof(unsigned int));
+	unsigned int *reference_literal_set = (unsigned int *)calloc(number_of_ta_chunks, sizeof(unsigned int));
+	unsigned int *erase      = (unsigned int *)calloc(number_of_clauses, sizeof(unsigned int));
+	/* count_present[k] = 1 if any Type Ia candidate has exactly k literals (k > 0). */
+	unsigned char *count_present = (unsigned char *)calloc(max_included_literals + 2, sizeof(unsigned char));
 
 	/* --- Pre-pass: selection + clause output + Type Ia candidacy --- */
-	int min_count  = INT_MAX;
 	int has_type1a = 0;
+	int min_count  = INT_MAX;
 
 	for (int j = 0; j < number_of_clauses; j++) {
 		if ((((float)fast_rand()) / ((float)FAST_RAND_MAX) > update_p) || (!clause_active[j])) {
@@ -425,28 +447,105 @@ void cb_type_i_feedback_minimal(
 				is_type1a[j] = 1;
 				lit_count[j] = count;
 				has_type1a   = 1;
+				if (count > 0) count_present[count] = 1;
 				if (count < min_count) min_count = count;
 			}
 		}
 	}
 
-	/* --- Build minimal_literal_set from clauses with fewest literals --- */
-	/* If min_count == 0 the smallest clause is empty -> fall back to plain TM (all Type Ia). */
-	if (has_type1a && min_count > 0) {
-		for (int j = 0; j < number_of_clauses; j++) {
-			if (!is_type1a[j] || lit_count[j] != min_count) continue;
-			unsigned int clause_pos = j * number_of_ta_chunks * number_of_state_bits;
-			for (int k = 0; k < number_of_ta_chunks - 1; k++) {
-				unsigned int ta_pos = k * number_of_state_bits + number_of_state_bits - 1;
-				minimal_literal_set[k] |= ta_state[clause_pos + ta_pos];
+	/* --- Pick the clause length that forms the reference set (0 = no reference) --- */
+	int selected_count = 0;
+	if (has_type1a && reference == MIN_REF_RANDOM_LENGTH_UNION) {
+		int num_distinct = 0;
+		for (int k = 1; k <= (int)max_included_literals; k++) {
+			if (count_present[k]) num_distinct++;
+		}
+		if (num_distinct > 0) {
+			/* Uniformly sample one of the distinct counts. */
+			int pick = fast_rand() % num_distinct;
+			int idx  = 0;
+			for (int k = 1; k <= (int)max_included_literals; k++) {
+				if (count_present[k]) {
+					if (idx == pick) { selected_count = k; break; }
+					idx++;
+				}
 			}
-			unsigned int ta_pos = (number_of_ta_chunks - 1) * number_of_state_bits + number_of_state_bits - 1;
-			minimal_literal_set[number_of_ta_chunks - 1] |= ta_state[clause_pos + ta_pos] & filter;
+		}
+	} else if (has_type1a && reference != MIN_REF_NONE) {
+		selected_count = min_count;
+	}
+
+	/* --- Build the reference literal set --- */
+	if (selected_count > 0) {
+		int single = -1;
+		if (reference == MIN_REF_SHORTEST_SINGLE) {
+			int ties = 0;
+			for (int j = 0; j < number_of_clauses; j++) {
+				if (is_type1a[j] && lit_count[j] == selected_count) ties++;
+			}
+			int pick = fast_rand() % ties;
+			for (int j = 0; j < number_of_clauses; j++) {
+				if (is_type1a[j] && lit_count[j] == selected_count && pick-- == 0) { single = j; break; }
+			}
+		}
+		for (int j = 0; j < number_of_clauses; j++) {
+			if (!is_type1a[j] || lit_count[j] != selected_count) continue;
+			if (single >= 0 && j != single) continue;
+			unsigned int clause_pos = j * number_of_ta_chunks * number_of_state_bits;
+			for (int k = 0; k < (int)number_of_ta_chunks; k++) {
+				unsigned int include = ta_state[clause_pos + k * number_of_state_bits + number_of_state_bits - 1];
+				if (k == (int)number_of_ta_chunks - 1) include &= filter;
+				reference_literal_set[k] |= include;
+			}
 		}
 	}
 
-	/* plain_type1a: give all candidates Type Ia (empty set or no candidates) */
-	int use_plain_type1a = (!has_type1a) || (min_count == 0);
+	/* --- Mark the firing clauses that will be erased instead of reinforced --- */
+	int num_nonempty = 0;
+	int num_erase    = 0;
+	for (int j = 0; j < number_of_clauses; j++) {
+		if (!is_type1a[j] || lit_count[j] == 0) continue;
+		num_nonempty++;
+
+		if (reference == MIN_REF_NONE) {
+			erase[j] = ((float)fast_rand()) / ((float)FAST_RAND_MAX) < random_erase_p;
+		} else if (selected_count > 0) {
+			unsigned int clause_pos = j * number_of_ta_chunks * number_of_state_bits;
+			int has_overlap = 0;
+			int has_extra   = 0;
+			int has_missing = 0;
+			for (int k = 0; k < (int)number_of_ta_chunks; k++) {
+				unsigned int include = ta_state[clause_pos + k * number_of_state_bits + number_of_state_bits - 1];
+				if (k == (int)number_of_ta_chunks - 1) include &= filter;
+				if (include & reference_literal_set[k])  has_overlap = 1;
+				if (include & ~reference_literal_set[k]) has_extra   = 1;
+				if (~include & reference_literal_set[k]) has_missing = 1;
+			}
+			if (condition == MIN_COND_EXCESS) {
+				erase[j] = has_extra;
+			} else if (condition == MIN_COND_SUPERSET) {
+				erase[j] = has_extra && !has_missing;
+			} else {
+				erase[j] = has_extra && has_overlap;
+			}
+		}
+		num_erase += erase[j];
+	}
+
+	if (shuffle) {
+		/* Same number of erased clauses, chosen uniformly without looking at their literals. */
+		int remaining = num_nonempty;
+		int needed    = num_erase;
+		for (int j = 0; j < number_of_clauses; j++) {
+			if (!is_type1a[j] || lit_count[j] == 0) continue;
+			erase[j] = needed > 0 && (int)(fast_rand() % remaining) < needed;
+			needed -= erase[j];
+			remaining--;
+		}
+	}
+
+	counts[0] += num_nonempty;
+	counts[1] += num_erase;
 
 	/* --- Feedback pass --- */
 	if (reuse_random_feedback && s > 1.0) {
@@ -462,36 +561,10 @@ void cb_type_i_feedback_minimal(
 			cb_initialize_random_streams(feedback_to_ta, number_of_literals, number_of_ta_chunks, s);
 		}
 
-		int give_type1a = 0;
-
-		if (is_type1a[j]) {
-			if (use_plain_type1a) {
-				give_type1a = 1;
-			} else {
-				/* Type Ib if clause shares at least one literal with minimal_literal_set
-				 * AND has extra literals beyond the overlap.
-				 * Clauses with zero overlap get Type Ia -- different pattern entirely. */
-				int has_overlap = 0;
-				int has_extra   = 0;
-				for (int k = 0; k < (int)number_of_ta_chunks; k++) {
-					unsigned int ta_pos = k * number_of_state_bits + number_of_state_bits - 1;
-					unsigned int clause_include = ta_state[clause_pos + ta_pos];
-					unsigned int min_chunk      = minimal_literal_set[k];
-					if (k == (int)number_of_ta_chunks - 1) {
-						clause_include &= filter;
-						min_chunk      &= filter;
-					}
-					if (clause_include & min_chunk)   has_overlap = 1;
-					if (clause_include & ~min_chunk)  has_extra   = 1;
-				}
-				give_type1a = !(has_overlap && has_extra);
-			}
-		}
-
-		if (give_type1a) {
+		if (is_type1a[j] && !erase[j]) {
 			/* Type Ia Feedback */
 			unsigned int cp = clause_pat[j];
-			for (int k = 0; k < (int)number_of_ta_chunks; k++) {
+			for (int k = 0; k < number_of_ta_chunks; k++) {
 				unsigned int ta_pos = k * number_of_state_bits;
 				if (boost_true_positive_feedback == 1) {
 					cb_inc(&ta_state[clause_pos + ta_pos], literal_active[k] & Xi[cp * number_of_ta_chunks + k], number_of_state_bits);
@@ -505,13 +578,18 @@ void cb_type_i_feedback_minimal(
 				}
 			}
 		} else {
-			/* Type Ib Feedback */
-			for (int k = 0; k < (int)number_of_ta_chunks; k++) {
+			/* Type Ib Feedback, restricted to the excess literals when excess_only is set.
+			 * The mask is read before the update of the same chunk, and never changes across chunks. */
+			for (int k = 0; k < number_of_ta_chunks; k++) {
 				unsigned int ta_pos = k * number_of_state_bits;
+				unsigned int target_literals = literal_active[k];
+				if (excess_only && erase[j]) {
+					target_literals &= ta_state[clause_pos + ta_pos + number_of_state_bits - 1] & ~reference_literal_set[k];
+				}
 				if (s > 1.0) {
-					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k] & feedback_to_ta[k], number_of_state_bits);
+					cb_dec(&ta_state[clause_pos + ta_pos], target_literals & feedback_to_ta[k], number_of_state_bits);
 				} else {
-					cb_dec(&ta_state[clause_pos + ta_pos], literal_active[k], number_of_state_bits);
+					cb_dec(&ta_state[clause_pos + ta_pos], target_literals, number_of_state_bits);
 				}
 			}
 		}
@@ -522,7 +600,9 @@ void cb_type_i_feedback_minimal(
 	free(clause_pat);
 	free(is_type1a);
 	free(lit_count);
-	free(minimal_literal_set);
+	free(erase);
+	free(reference_literal_set);
+	free(count_present);
 }
 
 void cb_type_ii_feedback(

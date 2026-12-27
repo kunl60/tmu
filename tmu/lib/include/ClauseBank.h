@@ -58,7 +58,13 @@ void cb_type_i_feedback_minimal(
     unsigned int max_included_literals,
     unsigned int *clause_active,
     unsigned int *literal_active,
-    unsigned int *Xi
+    unsigned int *Xi,
+    int reference,
+    int condition,
+    int excess_only,
+    int shuffle,
+    float random_erase_p,
+    unsigned long long *counts
 );
 
 void cb_type_ii_feedback(
