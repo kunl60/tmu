@@ -3,7 +3,7 @@ import argparse
 
 import numpy as np
 
-from tmu.data.fashion_mnist import KuzushijiMNIST
+from tmu.data.mnist import MNIST
 from tmu.models.classification.vanilla_classifier import TMClassifier
 from tmu.tools import BenchmarkTimer
 from tmu.util.cuda_profiler import CudaProfiler
@@ -20,7 +20,7 @@ def metrics(args):
 
 def main(args):
     experiment_results = metrics(args)
-    data = KuzushijiMNIST().get()
+    data = MNIST().get()
 
     tm = TMClassifier(
         type_iii_feedback=False,
@@ -31,7 +31,10 @@ def main(args):
         platform=args.platform,
         weighted_clauses=args.weighted_clauses,
         seed=42,
-        use_minimal_feedback=args.use_minimal_feedback
+        use_minimal_feedback=args.use_minimal_feedback,
+        minimal_reference=args.minimal_reference,
+        minimal_condition=args.minimal_condition,
+        minimal_random_erase_p=args.minimal_random_erase_p
     )
 
     _LOGGER.info(f"Running {TMClassifier} for {args.epochs}")
@@ -58,6 +61,9 @@ def main(args):
             _LOGGER.info(f"Epoch: {epoch + 1}, Accuracy: {result:.2f}, Training Time: {benchmark1.elapsed():.2f}s, "
                          f"Testing Time: {benchmark2.elapsed():.2f}s")
 
+        if args.use_minimal_feedback:
+            _LOGGER.info(f"Erase rate so far: {tm.minimal_erase_rate():.4f}")
+
         if args.platform == "CUDA":
             CudaProfiler().print_timings(benchmark=benchmark_total)
 
@@ -65,6 +71,14 @@ def main(args):
 
 
     return experiment_results
+
+
+def str2bool(value):
+    if value.lower() in ("true", "1", "yes"):
+        return True
+    if value.lower() in ("false", "0", "no"):
+        return False
+    raise argparse.ArgumentTypeError(f"expected True or False, got {value!r}")
 
 
 def default_args(**kwargs):
@@ -76,7 +90,13 @@ def default_args(**kwargs):
     parser.add_argument("--platform", default="CPU", type=str, choices=["CPU", "CPU_sparse", "CUDA"])
     parser.add_argument("--weighted_clauses", default=True, type=bool)
     parser.add_argument("--epochs", default=10, type=int)
-    parser.add_argument("--use_minimal_feedback", default=True, type=bool)
+    # type=bool would read "False" as True, so these flags parse the text instead
+    parser.add_argument("--use_minimal_feedback", default=True, type=str2bool)
+    parser.add_argument("--minimal_reference", default="none", type=str,
+                        choices=["shortest_union", "shortest_single", "random_length_union", "none"])
+    parser.add_argument("--minimal_condition", default="excess", type=str,
+                        choices=["overlap", "excess", "superset"])
+    parser.add_argument("--minimal_random_erase_p", default=0.1, type=float)
     args = parser.parse_args()
     for key, value in kwargs.items():
         if key in args.__dict__:
